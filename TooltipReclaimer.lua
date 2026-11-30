@@ -3,8 +3,8 @@
 -- AddLine, AddDoubleLine, and the line fontstrings' SetText are hooked, and
 -- the calling file is read from debugstack. Lines drawn by the client are
 -- "Game" and stay hidden unless /ttr game is on. The labels are a separate
--- frame. Detected addon hooks are listed under Options with the file they
--- came from.
+-- frame, redrawn when those lines change rather than on every frame.
+-- Detected addon hooks are listed under Options with the file they came from.
 
 local ADDON = ...
 local SELF = "TooltipReclaimer"
@@ -19,12 +19,22 @@ local db = {
 
 local sourceOf = setmetatable({}, { __mode = "k" })
 local tracked = {}
+local visible = {}
+local visibleCount = 0
+-- SetText stamps a fontstring with the frame time so AddLine can see that it
+-- already recorded the caller, without treating an older write as fresh.
+local justWrote = setmetatable({}, { __mode = "k" })
+local sizeOf = setmetatable({}, { __mode = "k" })
 local hookedMethods = setmetatable({}, { __mode = "k" })
 local hookedFonts = setmetatable({}, { __mode = "k" })
 local overlays = {}
 local errorOnce
+local refreshing = false
+local driver
+local offscreen = setmetatable({}, { __mode = "k" })
 
 local Remember
+local QueueRefresh
 
 local function Say(msg)
     print("|cff6ec6ffTooltip Reclaimer|r  " .. msg)
@@ -158,30 +168,46 @@ local function Color(addon)
     return HSV(hash % 360, 0.55, 1)
 end
 
+local colored = {}
+
 local function Colored(addon)
+    local cached = colored[addon]
+    if cached then return cached end
     local r, g, b = Color(addon)
-    return string.format("|cff%02x%02x%02x%s|r",
+    cached = string.format("|cff%02x%02x%02x%s|r",
         math.floor(r * 255 + 0.5),
         math.floor(g * 255 + 0.5),
         math.floor(b * 255 + 0.5),
         addon)
+    colored[addon] = cached
+    return cached
 end
 
 -- Closest addon frame in the stack. Blizzard frames are kept only as a fallback
 -- so a line the client drew is "Game", while a line an addon asked AddLine to
 -- draw is named for that addon even though FrameXML sits between them.
-local function Caller()
-    if type(debugstack) ~= "function" then return "Game" end
-    local ok, stack = pcall(debugstack, 2, 40, 0)
-    if not ok or type(stack) ~= "string" then return "Game" end
+--
+-- The near slice is enough for almost every addon. The far slice runs only
+-- when that slice had no player addon, so a client line does not format a
+-- 40-frame stack and an addon line usually formats about a dozen.
+local STACK_NEAR, STACK_FAR = 12, 24
+
+local function StackSlice(start, count)
+    local ok, stack = pcall(debugstack, start, count, 0)
+    if not ok or type(stack) ~= "string" or stack == "" then return nil end
     if type(issecretvalue) == "function" then
         local secretOk, secret = pcall(issecretvalue, stack)
-        if secretOk and secret then return "Game" end
+        if secretOk and secret then return nil end
     end
+    return stack
+end
 
-    local blizz, blizzDetail
+local function ParseStack(stack, blizz, blizzDetail)
+    local seen = 0
     for line in stack:gmatch("[^\r\n]+") do
-        if not line:find(SELF, 1, true) then
+        seen = seen + 1
+        if not line:find(SELF, 1, true)
+            and (line:find("ddOns", 1, true) or line:find("ddons", 1, true)) then
             local name = line:match("[Aa]dd[Oo]ns[/\\]+([^/\\:\"%]]+)")
             if name and name ~= SELF then
                 local file, num = line:match("([^/\\:\"%]]+%.lua)%D+(%d+)")
@@ -190,15 +216,38 @@ local function Caller()
                 end
                 local detail = file and num and (file .. ":" .. num) or nil
                 if not IsClient(name) then
-                    return name, detail
+                    return name, detail, blizz, blizzDetail, seen
                 elseif not blizz then
                     blizz, blizzDetail = name, detail
                 end
             end
         end
     end
+    return nil, nil, blizz, blizzDetail, seen
+end
+
+local function Caller()
+    if not db.enabled or type(debugstack) ~= "function" then return "Game" end
+    local stack = StackSlice(2, STACK_NEAR)
+    if not stack then return "Game" end
+    local name, detail, blizz, blizzDetail, seen = ParseStack(stack)
+    if name then return name, detail end
+    -- Fewer lines than we asked for means the stack ended. A client line
+    -- usually ends here, so it never pays for a second walk.
+    if (seen or 0) >= STACK_NEAR then
+        local deeper = StackSlice(2 + STACK_NEAR, STACK_FAR)
+        if deeper then
+            name, detail, blizz, blizzDetail = ParseStack(deeper, blizz, blizzDetail)
+            if name then return name, detail end
+        end
+    end
     if blizz then return blizz, blizzDetail end
     return "Game"
+end
+
+local function Now()
+    if GetTime then return GetTime() end
+    return 0
 end
 
 local function FontString(tooltip, side, index)
@@ -249,8 +298,16 @@ local function HookMethod(tooltip, method, handler)
     state[method] = tooltip[method]
 end
 
-local function HookFontString(fs)
+local function HookFontString(fs, tooltip)
     if not fs or type(hooksecurefunc) ~= "function" then return end
+    local state = hookedFonts[fs]
+    if state and state.SetText == fs.SetText and state.SetFormattedText == fs.SetFormattedText then
+        return
+    end
+    if not tooltip and fs.GetParent then
+        local ok, parent = pcall(fs.GetParent, fs)
+        if ok and type(parent) == "table" then tooltip = parent end
+    end
     local function hook(method)
         local fn = fs[method]
         if type(fn) ~= "function" then return end
@@ -261,9 +318,17 @@ local function HookFontString(fs)
         end
         if state[method] == fn then return end
         hooksecurefunc(fs, method, function(self)
+            if not db.enabled then return end
             local addon, detail = Caller()
-            local parent = self.GetParent and self:GetParent()
-            Remember(self, addon, detail, false, parent)
+            local prev = sourceOf[self]
+            -- The label is the addon, not the line text. Rewriting a line
+            -- every frame (health, auras) must not rebuild the overlay.
+            justWrote[self] = Now()
+            if prev and prev.addon == addon and prev.detail == detail then
+                return
+            end
+            Remember(self, addon, detail, false, tooltip)
+            QueueRefresh(tooltip)
         end)
         state[method] = fs[method]
     end
@@ -273,10 +338,10 @@ end
 
 -- upgradeOnly fills a line AddLine created before its fontstring was hooked.
 -- A later SetText (upgradeOnly false) is the real writer and replaces it.
-Remember = function(fs, addon, detail, upgradeOnly)
+Remember = function(fs, addon, detail, upgradeOnly, tooltip)
     if not fs or not addon then return end
     NoteSeen(addon, detail)
-    HookFontString(fs)
+    HookFontString(fs, tooltip)
     local prev = sourceOf[fs]
     if upgradeOnly and prev and (IsPlayer(prev.addon) or not IsPlayer(addon)) then
         return
@@ -303,28 +368,65 @@ local function InstallHooks(tooltip)
     HookMethod(tooltip, "AddLine", handlers.added)
     HookMethod(tooltip, "AddDoubleLine", handlers.addedDouble)
     HookMethod(tooltip, "ClearLines", ClearSources)
-    ForEachLine(tooltip, function(_, left, right)
-        HookFontString(left)
-        HookFontString(right)
-    end)
+    local count = PlainNumber(select(2, pcall(tooltip.NumLines, tooltip)))
+    if not count then
+        ForEachLine(tooltip, function(_, left, right)
+            HookFontString(left, tooltip)
+            HookFontString(right, tooltip)
+        end)
+        return
+    end
+    for i = 1, count do
+        HookFontString(FontString(tooltip, "TextLeft", i), tooltip)
+        HookFontString(FontString(tooltip, "TextRight", i), tooltip)
+    end
+end
+
+-- True when this fontstring's SetText hook already named the line during the
+-- AddLine that is running now. GetTime is stable for the whole frame, and the
+-- stamp is cleared so a later AddLine cannot reuse it.
+local function FreshWrite(fs, now)
+    if not fs then return false end
+    local stamp = justWrote[fs]
+    justWrote[fs] = nil
+    return stamp ~= nil and stamp == now
 end
 
 OnAdded = function(tooltip, isDouble)
-    local addon, detail = Caller()
     local count = PlainNumber(select(2, pcall(tooltip.NumLines, tooltip)))
     if not count or count < 1 then return end
-    Remember(FontString(tooltip, "TextLeft", count), addon, detail, true)
-    if isDouble then
-        Remember(FontString(tooltip, "TextRight", count), addon, detail, true)
+    local left = FontString(tooltip, "TextLeft", count)
+    local right = isDouble and FontString(tooltip, "TextRight", count) or nil
+    if not db.enabled then
+        HookFontString(left, tooltip)
+        HookFontString(right, tooltip)
+        if left then justWrote[left] = nil end
+        if right then justWrote[right] = nil end
+        return
     end
-    InstallHooks(tooltip)
+    local now = Now()
+    local leftFresh = FreshWrite(left, now)
+    local rightFresh = not right or FreshWrite(right, now)
+    if not (leftFresh and rightFresh) then
+        local addon, detail = Caller()
+        Remember(left, addon, detail, true, tooltip)
+        if right then Remember(right, addon, detail, true, tooltip) end
+    end
+    QueueRefresh(tooltip)
 end
 
 ClearSources = function(tooltip)
     ForEachLine(tooltip, function(_, left, right)
-        if left then sourceOf[left] = nil end
-        if right then sourceOf[right] = nil end
+        if left then
+            sourceOf[left] = nil
+            justWrote[left] = nil
+        end
+        if right then
+            sourceOf[right] = nil
+            justWrote[right] = nil
+        end
     end)
+    QueueRefresh(tooltip)
 end
 
 local function IsGameTooltip(frame)
@@ -351,21 +453,34 @@ local function OnScreen(tooltip)
     return true
 end
 
+-- Reused so a tooltip rebuild does not allocate a table per line.
+local collectBuf = {}
+
 local function Collect(left, right, includeGame)
-    local out = {}
+    local n = 0
     local function add(fs)
         if not Shown(fs) then return end
         local src = sourceOf[fs]
         local addon = src and src.addon or "Game"
         if not includeGame and IsClient(addon) then return end
         local detail = src and src.detail
-        local last = out[#out]
+        local last = n > 0 and collectBuf[n]
         if last and last.addon == addon and last.detail == detail then return end
-        out[#out + 1] = { addon = addon, detail = detail }
+        n = n + 1
+        local slot = collectBuf[n]
+        if not slot then
+            slot = {}
+            collectBuf[n] = slot
+        end
+        slot.addon = addon
+        slot.detail = detail
     end
     add(left)
     add(right)
-    return out
+    for i = n + 1, #collectBuf do
+        collectBuf[i] = nil
+    end
+    return collectBuf
 end
 
 local function FormatSources(sources, withFile)
@@ -413,6 +528,7 @@ local function Row(overlay, index)
     if row.text.SetWordWrap then row.text:SetWordWrap(false) end
     row.text:SetShadowColor(0, 0, 0, 1)
     row.text:SetShadowOffset(1, -1)
+    row.text:SetJustifyV("MIDDLE")
     overlay.rows[index] = row
     return row
 end
@@ -420,7 +536,7 @@ end
 local function SideBlocked(tooltip, width, direction)
     local tipLeft, tipRight = Metric(tooltip, "GetLeft"), Metric(tooltip, "GetRight")
     if not tipLeft or not tipRight then return false end
-    for _, other in pairs(tracked) do
+    for _, other in pairs(visible) do
         if other ~= tooltip and Flag(other, "IsShown") then
             local left, right = Metric(other, "GetLeft"), Metric(other, "GetRight")
             if left and right then
@@ -449,52 +565,124 @@ local function ShouldPlaceRight(tooltip, width)
     return (uiRight - tipRight) >= tipLeft
 end
 
+local function ApplyPlacement(tooltip, overlay, placeRight)
+    local y = overlay.relY or 0
+    if overlay.placeRight ~= placeRight or overlay.relYApplied ~= y then
+        overlay.placeRight = placeRight
+        overlay.relYApplied = y
+        overlay:ClearAllPoints()
+        if placeRight then
+            overlay:SetPoint("TOPLEFT", tooltip, "TOPRIGHT", 4, y)
+        else
+            overlay:SetPoint("TOPRIGHT", tooltip, "TOPLEFT", -4, y)
+        end
+    end
+    local justify = placeRight and "LEFT" or "RIGHT"
+    if overlay.justified == justify then return end
+    overlay.justified = justify
+    for i = 1, overlay.shownRows or 0 do
+        local row = overlay.rows[i]
+        if row then row.text:SetJustifyH(justify) end
+    end
+end
+
+local function VisitLines(tooltip, fn)
+    local count = PlainNumber(select(2, pcall(tooltip.NumLines, tooltip)))
+    if not count then
+        ForEachLine(tooltip, fn)
+        return
+    end
+    for i = 1, count do
+        fn(i, FontString(tooltip, "TextLeft", i), FontString(tooltip, "TextRight", i))
+    end
+end
+
+local entryBuf = {}
+
 local function Refresh(tooltip)
-    local overlay = overlays[tooltip] or MakeOverlay(tooltip)
-    if not Flag(tooltip, "IsShown") or not OnScreen(tooltip) then
-        overlay:Hide()
+    local overlay = overlays[tooltip]
+    if not db.enabled or not Flag(tooltip, "IsShown") then
+        if overlay then overlay:Hide() end
         return
     end
-    InstallHooks(tooltip)
+    if not OnScreen(tooltip) then
+        offscreen[tooltip] = true
+        if overlay then overlay:Hide() end
+        return
+    end
+    offscreen[tooltip] = nil
 
-    if not db.enabled then
-        overlay:Hide()
+    local tipTop = Metric(tooltip, "GetTop")
+    if not tipTop then
+        if overlay then overlay:Hide() end
         return
     end
 
-    local entries = {}
+    overlay = overlay or MakeOverlay(tooltip)
+
+    local n = 0
     local maxWidth = 40
-    ForEachLine(tooltip, function(_, left, right)
+    local textChanged = false
+    VisitLines(tooltip, function(_, left, right)
+        HookFontString(left, tooltip)
+        HookFontString(right, tooltip)
         local anchor = Shown(left) and left or (Shown(right) and right or nil)
         if not anchor then return end
         local sources = Collect(left, right, db.showGame)
         if #sources == 0 then return end
         local mid, height = CenterOf(anchor)
         if not mid then return end
-        local row = Row(overlay, #entries + 1)
-        row.text:SetText(FormatSources(sources, db.showFile))
-        local width = Metric(row.text, "GetStringWidth") or 0
+        n = n + 1
+        local row = Row(overlay, n)
+        local text = FormatSources(sources, db.showFile)
+        local width = row.cachedWidth
+        if row.cachedText ~= text then
+            textChanged = true
+            row.text:SetText(text)
+            row.cachedText = text
+            width = Metric(row.text, "GetStringWidth") or 0
+            row.cachedWidth = width
+        end
+        width = width or 0
         if width > maxWidth then maxWidth = width end
-        entries[#entries + 1] = { mid = mid, height = height or 12 }
+        local entry = entryBuf[n]
+        if not entry then
+            entry = {}
+            entryBuf[n] = entry
+        end
+        -- Screen position moves with the cursor. The distance from the
+        -- tooltip top does not, so a moving tooltip can keep its anchors.
+        entry.mid = mid
+        entry.rel = math.floor((mid - tipTop) * 2 + 0.5) / 2
+        entry.height = math.floor((height or 12) * 2 + 0.5) / 2
+        entry.text = text
     end)
 
-    if #entries == 0 then
+    if n == 0 then
+        overlay.shownRows = 0
         overlay:Hide()
         return
     end
+
+    local unchanged = not textChanged and overlay:IsShown() and overlay.shownRows == n
+    if unchanged then
+        for i = 1, n do
+            local row = overlay.rows[i]
+            local entry = entryBuf[i]
+            if not row or row.rel ~= entry.rel or row.lastH ~= entry.height then
+                unchanged = false
+                break
+            end
+        end
+    end
+    if unchanged then return end
 
     local padX, padY = 6, 3
     local width = maxWidth + padX * 2
-    local placeRight = ShouldPlaceRight(tooltip, width)
-
-    local tipTop = Metric(tooltip, "GetTop")
-    if not tipTop then
-        overlay:Hide()
-        return
-    end
 
     local topEdge, botEdge
-    for _, entry in ipairs(entries) do
+    for i = 1, n do
+        local entry = entryBuf[i]
         local half = math.max(entry.height, 12) / 2
         local top = entry.mid + half
         local bot = entry.mid - half
@@ -508,47 +696,130 @@ local function Refresh(tooltip)
     overlay:SetFrameLevel(level)
     overlay:SetWidth(width)
     overlay:SetHeight((topEdge - botEdge) + padY * 2)
-    overlay:ClearAllPoints()
-    local y = topEdge + padY - tipTop
-    if placeRight then
-        overlay:SetPoint("TOPLEFT", tooltip, "TOPRIGHT", 4, y)
-    else
-        overlay:SetPoint("TOPRIGHT", tooltip, "TOPLEFT", -4, y)
-    end
 
-    local justify = placeRight and "LEFT" or "RIGHT"
     local overlayTop = topEdge + padY
-    for i, entry in ipairs(entries) do
+    for i = 1, n do
+        local entry = entryBuf[i]
         local row = overlay.rows[i]
         local rowH = math.max(entry.height or 12, 12)
+        row.rel = entry.rel
+        row.lastH = entry.height
         row:SetHeight(rowH)
-        row.text:SetJustifyH(justify)
-        row.text:SetJustifyV("MIDDLE")
         row:ClearAllPoints()
         local rowTop = entry.mid + rowH / 2
         row:SetPoint("TOPLEFT", overlay, "TOPLEFT", padX, rowTop - overlayTop)
         row:SetPoint("TOPRIGHT", overlay, "TOPRIGHT", -padX, rowTop - overlayTop)
         row:Show()
     end
-    for i = #entries + 1, #overlay.rows do
+    overlay.shownRows = n
+    for i = n + 1, #overlay.rows do
         overlay.rows[i]:Hide()
     end
+
+    overlay.relY = overlayTop - tipTop
+    overlay.placeWidth = width
+    ApplyPlacement(tooltip, overlay, ShouldPlaceRight(tooltip, width))
     overlay:Show()
 end
 
 local function SafeRefresh(tooltip)
+    refreshing = true
     local ok, err = pcall(Refresh, tooltip)
+    refreshing = false
     if not ok and not errorOnce then
         errorOnce = true
         Say("|cffff8888couldn't draw labels:|r " .. tostring(err))
     end
 end
 
+local function Reposition(tooltip)
+    if not db.enabled or not Flag(tooltip, "IsShown") then return end
+    local overlay = overlays[tooltip]
+    if not OnScreen(tooltip) then
+        offscreen[tooltip] = true
+        if overlay and overlay:IsShown() then overlay:Hide() end
+        return
+    end
+    if offscreen[tooltip] then
+        offscreen[tooltip] = nil
+        QueueRefresh(tooltip)
+        return
+    end
+    if not overlay or not overlay:IsShown() or not overlay.placeWidth then return end
+    local placeRight = ShouldPlaceRight(tooltip, overlay.placeWidth)
+    if placeRight == overlay.placeRight then return end
+    ApplyPlacement(tooltip, overlay, placeRight)
+end
+
+-- The overlay is anchored to the tooltip, so it follows the cursor without
+-- being rebuilt. Content is drawn the frame after it changes. Which side it
+-- sits on is checked on a short timer, only while a tooltip is on screen.
+local PLACE_EVERY = 0.1
+local dirtyA, dirtyB = {}, {}
+local dirtyList = dirtyA
+local dirtySet = {}
+
+local function Watch(tooltip, on)
+    if on then
+        if visible[tooltip] then return end
+        visible[tooltip] = true
+        visibleCount = visibleCount + 1
+    else
+        if not visible[tooltip] then return end
+        visible[tooltip] = nil
+        visibleCount = visibleCount - 1
+    end
+    if visibleCount > 0 or #dirtyList > 0 then
+        driver:Show()
+    end
+end
+
+QueueRefresh = function(tooltip)
+    if refreshing or not db.enabled or not tooltip or dirtySet[tooltip] then return end
+    if not tracked[tooltip] then return end
+    if not Flag(tooltip, "IsShown") then return end
+    dirtySet[tooltip] = true
+    dirtyList[#dirtyList + 1] = tooltip
+    driver:Show()
+end
+
+driver = CreateFrame("Frame")
+driver:Hide()
+driver.placeIn = PLACE_EVERY
+driver:SetScript("OnUpdate", function(self, elapsed)
+    if #dirtyList > 0 then
+        -- Swap first so a refresh that dirties another tooltip cannot walk
+        -- the list it is appending to.
+        local batch = dirtyList
+        dirtyList = (batch == dirtyA) and dirtyB or dirtyA
+        for i = 1, #batch do
+            local tooltip = batch[i]
+            batch[i] = nil
+            dirtySet[tooltip] = nil
+            SafeRefresh(tooltip)
+        end
+    end
+
+    if visibleCount == 0 then
+        if #dirtyList == 0 then self:Hide() end
+        return
+    end
+
+    self.placeIn = self.placeIn - elapsed
+    if self.placeIn > 0 then return end
+    self.placeIn = PLACE_EVERY
+    for tooltip in pairs(visible) do
+        Reposition(tooltip)
+    end
+end)
+
 local function RefreshShown()
     for tooltip in pairs(tracked) do
-        if Flag(tooltip, "IsShown") then
+        if db.enabled and Flag(tooltip, "IsShown") then
+            Watch(tooltip, true)
             SafeRefresh(tooltip)
         else
+            Watch(tooltip, false)
             local overlay = overlays[tooltip]
             if overlay then overlay:Hide() end
         end
@@ -560,14 +831,40 @@ local function Track(tooltip)
     tracked[tooltip] = tooltip
     local ok, err = pcall(function()
         InstallHooks(tooltip)
-        tooltip:HookScript("OnShow", function(self) SafeRefresh(self) end)
+        tooltip:HookScript("OnShow", function(self)
+            if not db.enabled then return end
+            Watch(self, true)
+            QueueRefresh(self)
+        end)
         tooltip:HookScript("OnHide", function(self)
+            Watch(self, false)
             local overlay = overlays[self]
             if overlay then overlay:Hide() end
         end)
-        tooltip:HookScript("OnUpdate", function(self)
-            if db.enabled and Flag(self, "IsShown") then SafeRefresh(self) end
+        tooltip:HookScript("OnSizeChanged", function(self, width, height)
+            if refreshing or not db.enabled then return end
+            local slot = sizeOf[self]
+            local same = false
+            if slot then
+                local okSame, equal = pcall(function()
+                    return slot[1] == width and slot[2] == height
+                end)
+                same = okSame and equal or false
+            end
+            if same then return end
+            if not slot then
+                slot = {}
+                sizeOf[self] = slot
+            end
+            pcall(function()
+                slot[1], slot[2] = width, height
+            end)
+            QueueRefresh(self)
         end)
+        if db.enabled and Flag(tooltip, "IsShown") then
+            Watch(tooltip, true)
+            QueueRefresh(tooltip)
+        end
     end)
     if not ok and not errorOnce then
         errorOnce = true
@@ -1186,11 +1483,8 @@ events:SetScript("OnEvent", function(_, event, name)
     end
     if event == "PLAYER_LOGIN" then
         LoadDB()
-        ScanGlobals()
         if db.enabled then
             Say("On. Labels sit beside the tooltip. |cffc7c7c7/ttr options|r opens the menu.")
         end
     end
 end)
-
-ScanGlobals()
