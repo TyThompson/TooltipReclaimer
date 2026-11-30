@@ -269,10 +269,26 @@ local function ForEachLine(tooltip, fn)
     end
 end
 
+-- Spacer lines are real fontstrings (" ", a color code, a texture) with enough
+-- width to pass a pixel check. Labeling them puts a name in the gap and makes
+-- the column look shifted off the text.
+local function HasVisibleText(fs)
+    if type(fs.GetText) ~= "function" then return true end
+    local ok, text = pcall(fs.GetText, fs)
+    if not ok or IsSecret(text) or type(text) ~= "string" then return true end
+    text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|C%x%x%x%x%x%x%x%x", "")
+    text = text:gsub("|r", ""):gsub("|R", "")
+    text = text:gsub("|n", ""):gsub("|N", "")
+    text = text:gsub("|T.-|t", ""):gsub("|A.-|a", "")
+    text = text:gsub("\194\160", "")
+    return text:find("%S") ~= nil
+end
+
 local function Shown(fs)
     if not fs then return false end
     local shown = Flag(fs, "IsShown")
     if shown == nil or shown == false then return false end
+    if not HasVisibleText(fs) then return false end
     local width = Metric(fs, "GetStringWidth")
     if not width then return true end
     return width > 1
