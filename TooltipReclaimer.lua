@@ -13,7 +13,7 @@ local MAX_LINES = 200
 local db = {
     enabled = true,
     showGame = false,
-    showFile = false,
+    showFile = true,
     seen = {},
 }
 
@@ -48,7 +48,9 @@ local function LoadDB()
     end
     if saved.enabled == nil then saved.enabled = true end
     if saved.showGame == nil then saved.showGame = false end
-    if saved.showFile == nil then saved.showFile = false end
+    -- File names start on. This table is account-wide, so turning them off
+    -- turns them off for every character.
+    if saved.showFile == nil then saved.showFile = true end
     if type(saved.seen) ~= "table" then saved.seen = {} end
     -- Drop leftover filter data from older versions.
     saved.hidden = nil
@@ -943,7 +945,7 @@ local function Help()
     Say("|cffdddddd/ttr|r  toggle the labels")
     Say("|cffdddddd/ttr options|r  open the options menu")
     Say("|cffdddddd/ttr game|r  also name lines that come from the game client")
-    Say("|cffdddddd/ttr file|r  add the file and line that wrote each one")
+    Say("|cffdddddd/ttr file|r  toggle the file and line that wrote each one")
     Say("|cffdddddd/ttr list|r  print sources for the tooltip under the cursor")
 end
 
