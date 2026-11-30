@@ -23,7 +23,7 @@ Under **Esc > Options > AddOns > Tooltip Reclaimer**:
 /ttr             toggle the labels
 /ttr options     open the options menu
 /ttr game        also name lines that come from the game client
-/ttr file        add the file and line that wrote each one
+/ttr file        toggle the file and line that wrote each one
 /ttr list        print sources for the tooltip under the cursor
 ```
 
