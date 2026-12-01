@@ -35,6 +35,8 @@ local offscreen = setmetatable({}, { __mode = "k" })
 
 local Remember
 local QueueRefresh
+local AssignSource
+local ReadText
 
 local function Say(msg)
     print("|cff6ec6ffTooltip Reclaimer|r  " .. msg)
@@ -70,8 +72,9 @@ local function IsPlayer(addon)
     return addon and not IsClient(addon)
 end
 
--- Midnight tooltips hand back secret numbers. type() still says "number",
--- and a comparison raises once this addon has tainted the execution.
+-- Midnight tooltips hand back secret values. type() still says "string" or
+-- "number", and a comparison raises once this addon has tainted the execution.
+-- debugstack does this when the call stack itself is secret.
 local function IsSecret(value)
     if type(issecretvalue) ~= "function" then return false end
     local ok, secret = pcall(issecretvalue, value)
@@ -196,11 +199,12 @@ local STACK_NEAR, STACK_FAR = 12, 24
 
 local function StackSlice(start, count)
     local ok, stack = pcall(debugstack, start, count, 0)
-    if not ok or type(stack) ~= "string" or stack == "" then return nil end
-    if type(issecretvalue) == "function" then
-        local secretOk, secret = pcall(issecretvalue, stack)
-        if secretOk and secret then return nil end
-    end
+    -- A secret stack raises on `==` and on every string op. Check first, and
+    -- if a compare still raises, treat the stack as unreadable. That was
+    -- erroring on every tooltip write once debugstack started returning secrets.
+    if not ok or IsSecret(stack) or type(stack) ~= "string" then return nil end
+    local plain, empty = pcall(function() return stack == "" end)
+    if not plain or empty then return nil end
     return stack
 end
 
@@ -228,10 +232,12 @@ local function ParseStack(stack, blizz, blizzDetail)
     return nil, nil, blizz, blizzDetail, seen
 end
 
+-- nil means the stack could not be read. Callers leave the previous source
+-- alone: a secret stack is not evidence the line came from the client.
 local function Caller()
     if not db.enabled or type(debugstack) ~= "function" then return "Game" end
     local stack = StackSlice(2, STACK_NEAR)
-    if not stack then return "Game" end
+    if not stack then return end
     local name, detail, blizz, blizzDetail, seen = ParseStack(stack)
     if name then return name, detail end
     -- Fewer lines than we asked for means the stack ended. A client line
@@ -338,14 +344,12 @@ local function HookFontString(fs, tooltip)
         hooksecurefunc(fs, method, function(self)
             if not db.enabled then return end
             local addon, detail = Caller()
-            local prev = sourceOf[self]
-            -- The label is the addon, not the line text. Rewriting a line
-            -- every frame (health, auras) must not rebuild the overlay.
+            -- Leave justWrote unset when the stack is secret so AddLine can
+            -- try again from its own frame. A secret stack is not "Game",
+            -- and rewriting health must not refresh or replace the source.
+            if not addon then return end
             justWrote[self] = Now()
-            if prev and prev.addon == addon and prev.detail == detail then
-                return
-            end
-            Remember(self, addon, detail, false, tooltip)
+            if not AssignSource(self, addon, detail, ReadText(self), false) then return end
             QueueRefresh(tooltip)
         end)
         state[method] = fs[method]
@@ -354,17 +358,140 @@ local function HookFontString(fs, tooltip)
     hook("SetFormattedText")
 end
 
+ReadText = function(fs)
+    if type(fs) ~= "table" or type(fs.GetText) ~= "function" then return nil end
+    local ok, text = pcall(fs.GetText, fs)
+    if not ok or IsSecret(text) or type(text) ~= "string" then return nil end
+    return text
+end
+
+local function LineCount(text)
+    local n, i = 1, 1
+    while true do
+        local nl = text:find("\n", i, true)
+        local bar = text:find("|n", i, true)
+        local barN = text:find("|N", i, true)
+        local pos, len
+        if nl and (not bar or nl < bar) and (not barN or nl < barN) then
+            pos, len = nl, 1
+        elseif bar and (not barN or bar < barN) then
+            pos, len = bar, 2
+        elseif barN then
+            pos, len = barN, 2
+        else
+            break
+        end
+        n = n + 1
+        i = pos + len
+    end
+    return n
+end
+
+-- The text an addon joined onto a line someone else already wrote, after a
+-- newline. NodeSight does this so "Gathered with Mining" shares the game's
+-- "Crafting Reagent" fontstring.
+local function Appended(prev, text)
+    if type(prev) ~= "string" or type(text) ~= "string" then return nil end
+    if #text <= #prev or text:sub(1, #prev) ~= prev then return nil end
+    local rest = text:sub(#prev + 1)
+    if rest:sub(1, 1) == "\n" then return rest:sub(2) end
+    local lead = rest:sub(1, 2)
+    if lead == "|n" or lead == "|N" then return rest:sub(3) end
+    return nil
+end
+
+local function SameParts(a, b)
+    if not a or not b or #a ~= #b then return false end
+    for i = 1, #a do
+        if a[i].addon ~= b[i].addon or a[i].detail ~= b[i].detail or a[i].n ~= b[i].n then
+            return false
+        end
+    end
+    return true
+end
+
+-- True when the label text or which line it sits on changed.
 -- upgradeOnly fills a line AddLine created before its fontstring was hooked.
 -- A later SetText (upgradeOnly false) is the real writer and replaces it.
+AssignSource = function(fs, addon, detail, text, upgradeOnly)
+    if not fs or not addon then return false end
+    local prev = sourceOf[fs]
+    local usable = type(text) == "string" and text or nil
+    if upgradeOnly and prev and (IsPlayer(prev.addon) or not IsPlayer(addon)) then
+        if usable and not prev.text then prev.text = usable end
+        return false
+    end
+    -- Can't see the new text. Leave a line that already holds more than one
+    -- source alone; replacing it would put one name back in the gap.
+    if not usable and prev and prev.parts
+        and (#prev.parts > 1 or (prev.parts[1].n or 1) > 1) then
+        return false
+    end
+    -- Setting the same string again must not collapse a split line back into
+    -- one source. Tooltip rebuilds repeat the append.
+    if prev and usable and prev.text == usable and prev.addon == addon and prev.detail == detail then
+        return false
+    end
+
+    local parts
+    if prev and usable and type(prev.text) == "string" then
+        local rest = Appended(prev.text, usable)
+        if rest then
+            parts = {}
+            if prev.parts then
+                for i = 1, #prev.parts do
+                    local part = prev.parts[i]
+                    parts[i] = { addon = part.addon, detail = part.detail, n = part.n }
+                end
+            else
+                parts[1] = {
+                    addon = prev.addon,
+                    detail = prev.detail,
+                    n = LineCount(prev.text),
+                }
+            end
+            local added = LineCount(rest)
+            local last = parts[#parts]
+            if last and last.addon == addon and last.detail == detail then
+                last.n = (last.n or 1) + added
+            else
+                parts[#parts + 1] = { addon = addon, detail = detail, n = added }
+            end
+        end
+    end
+    if not parts then
+        local n = usable and LineCount(usable) or 1
+        -- Same addon, one line, new words (health, auras). Keep the label.
+        if prev and prev.addon == addon and prev.detail == detail and n == 1
+            and prev.parts and #prev.parts == 1 and (prev.parts[1].n or 1) == 1 then
+            if usable then prev.text = usable end
+            return false
+        end
+        parts = { { addon = addon, detail = detail, n = n } }
+    end
+
+    local multi = #parts > 1 or (parts[1].n or 1) > 1
+    local changed = not prev or prev.addon ~= addon or prev.detail ~= detail
+        or not SameParts(prev.parts, parts)
+        or (multi and usable and prev.text ~= usable)
+    if not changed then
+        if usable then prev.text = usable end
+        return false
+    end
+    NoteSeen(addon, detail)
+    sourceOf[fs] = {
+        addon = addon,
+        detail = detail,
+        text = usable or (prev and prev.text) or nil,
+        parts = parts,
+    }
+    return true
+end
+
 Remember = function(fs, addon, detail, upgradeOnly, tooltip)
     if not fs or not addon then return end
-    NoteSeen(addon, detail)
     HookFontString(fs, tooltip)
-    local prev = sourceOf[fs]
-    if upgradeOnly and prev and (IsPlayer(prev.addon) or not IsPlayer(addon)) then
-        return
-    end
-    sourceOf[fs] = { addon = addon, detail = detail }
+    AssignSource(fs, addon, detail, ReadText(fs), upgradeOnly)
 end
 
 local OnAdded, ClearSources
@@ -427,8 +554,10 @@ OnAdded = function(tooltip, isDouble)
     local rightFresh = not right or FreshWrite(right, now)
     if not (leftFresh and rightFresh) then
         local addon, detail = Caller()
-        Remember(left, addon, detail, true, tooltip)
-        if right then Remember(right, addon, detail, true, tooltip) end
+        if addon then
+            Remember(left, addon, detail, true, tooltip)
+            if right then Remember(right, addon, detail, true, tooltip) end
+        end
     end
     QueueRefresh(tooltip)
 end
@@ -499,6 +628,96 @@ local function Collect(left, right, includeGame)
         collectBuf[i] = nil
     end
     return collectBuf
+end
+
+-- One label per source that shares a fontstring, sitting on the first visual
+-- line of that source. A single line returns 0 and the caller keeps the
+-- centered box, which is the same point. Word wrap and an appended newline
+-- (NodeSight under "Crafting Reagent") would otherwise put the name in the gap.
+local slotBuf = {}
+
+local function VisualLines(fs, logical)
+    local n = Metric(fs, "GetNumLines")
+    if n and n > 1 then return n end
+    if logical and logical > 1 then return logical end
+    return 1
+end
+
+local function LineSlots(fs)
+    local src = sourceOf[fs]
+    local parts = src and src.parts
+    local logical = 0
+    if parts then
+        for i = 1, #parts do
+            logical = logical + (parts[i].n or 1)
+        end
+    end
+    local count = VisualLines(fs, logical)
+    if not ((parts and #parts > 1) or count > 1) then return 0 end
+    local top = Metric(fs, "GetTop")
+    local bottom = Metric(fs, "GetBottom")
+    if not top or not bottom or top <= bottom then return 0 end
+    local lineH = (top - bottom) / count
+    local n = 0
+    local function put(addon, detail, index)
+        n = n + 1
+        local slot = slotBuf[n]
+        if not slot then
+            slot = {}
+            slotBuf[n] = slot
+        end
+        slot.addon = addon
+        slot.detail = detail
+        slot.mid = top - (index + 0.5) * lineH
+        slot.height = lineH
+    end
+    if parts and (#parts > 1 or (parts[1] and (parts[1].n or 1) > 1)) then
+        local index = 0
+        for i = 1, #parts do
+            if index >= count then break end
+            local part = parts[i]
+            put(part.addon, part.detail, index)
+            index = index + (part.n or 1)
+        end
+    else
+        put(src and src.addon or "Game", src and src.detail, 0)
+    end
+    for i = n + 1, #slotBuf do
+        slotBuf[i] = nil
+    end
+    return n
+end
+
+local function LeadSource(fs)
+    if not Shown(fs) then return nil end
+    local src = sourceOf[fs]
+    local part = src and src.parts and src.parts[1]
+    if part then return part.addon, part.detail end
+    return src and src.addon or "Game", src and src.detail
+end
+
+local function FillPair(a, aDetail, b, bDetail, includeGame)
+    local n = 0
+    local function add(addon, detail)
+        if not addon then return end
+        if not includeGame and IsClient(addon) then return end
+        local last = n > 0 and collectBuf[n]
+        if last and last.addon == addon and last.detail == detail then return end
+        n = n + 1
+        local slot = collectBuf[n]
+        if not slot then
+            slot = {}
+            collectBuf[n] = slot
+        end
+        slot.addon = addon
+        slot.detail = detail
+    end
+    add(a, aDetail)
+    add(b, bDetail)
+    for i = n + 1, #collectBuf do
+        collectBuf[i] = nil
+    end
+    return n
 end
 
 local function FormatSources(sources, withFile)
@@ -641,14 +860,7 @@ local function Refresh(tooltip)
     local n = 0
     local maxWidth = 40
     local textChanged = false
-    VisitLines(tooltip, function(_, left, right)
-        HookFontString(left, tooltip)
-        HookFontString(right, tooltip)
-        local anchor = Shown(left) and left or (Shown(right) and right or nil)
-        if not anchor then return end
-        local sources = Collect(left, right, db.showGame)
-        if #sources == 0 then return end
-        local mid, height = CenterOf(anchor)
+    local function Push(sources, mid, height)
         if not mid then return end
         n = n + 1
         local row = Row(overlay, n)
@@ -674,6 +886,40 @@ local function Refresh(tooltip)
         entry.rel = math.floor((mid - tipTop) * 2 + 0.5) / 2
         entry.height = math.floor((height or 12) * 2 + 0.5) / 2
         entry.text = text
+    end
+    VisitLines(tooltip, function(_, left, right)
+        HookFontString(left, tooltip)
+        HookFontString(right, tooltip)
+        local slots, side = 0, nil
+        if Shown(left) then
+            slots = LineSlots(left)
+            if slots > 0 then side = left end
+        end
+        if slots < 1 and Shown(right) then
+            slots = LineSlots(right)
+            if slots > 0 then side = right end
+        end
+        if slots > 0 then
+            local other = side == left and right or left
+            local oAddon, oDetail = LeadSource(other)
+            for i = 1, slots do
+                local slot = slotBuf[i]
+                local extra, extraDetail
+                if i == 1 then
+                    extra, extraDetail = oAddon, oDetail
+                end
+                if FillPair(slot.addon, slot.detail, extra, extraDetail, db.showGame) > 0 then
+                    Push(collectBuf, slot.mid, slot.height)
+                end
+            end
+            return
+        end
+        local anchor = Shown(left) and left or (Shown(right) and right or nil)
+        if not anchor then return end
+        local sources = Collect(left, right, db.showGame)
+        if #sources == 0 then return end
+        local mid, height = CenterOf(anchor)
+        Push(sources, mid, height)
     end)
 
     if n == 0 then
