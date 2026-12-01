@@ -1428,6 +1428,24 @@ local function NewAddonRow(parent, addon)
     return row
 end
 
+-- BigWigs Packager writes the git tag into the TOC. An unpackaged checkout
+-- still has the @project-version@ token, which is not a build you can match.
+local function AddonVersion()
+    local function read(fn, name)
+        if type(fn) ~= "function" or type(name) ~= "string" then return end
+        local ok, value = pcall(fn, name, "Version")
+        if not ok or type(value) ~= "string" then return end
+        if value == "" or value == "@project-version@" then return end
+        return value
+    end
+    local fromCatalog = C_AddOns and C_AddOns.GetAddOnMetadata
+    return read(fromCatalog, ADDON)
+        or read(fromCatalog, SELF)
+        or read(GetAddOnMetadata, ADDON)
+        or read(GetAddOnMetadata, SELF)
+        or "dev"
+end
+
 local function RegisterOptions()
     if not (_G.InterfaceOptions_AddCategory
         or (Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory)) then
@@ -1458,8 +1476,18 @@ local function RegisterOptions()
         scroll:HookScript("OnSizeChanged", anchorBar)
     end
 
+    local version = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    version:SetPoint("TOPRIGHT", -8, -12)
+    version:SetJustifyH("RIGHT")
+    version:SetWordWrap(false)
+    version:SetTextColor(0.62, 0.62, 0.62)
+    version:SetText("Version " .. AddonVersion())
+
     local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 8, -8)
+    title:SetPoint("RIGHT", version, "LEFT", -12, 0)
+    title:SetJustifyH("LEFT")
+    title:SetWordWrap(false)
     title:SetText("TooltipReclaimer")
 
     local credit = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
