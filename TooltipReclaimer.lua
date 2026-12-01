@@ -755,15 +755,24 @@ local function MakeOverlay(tooltip)
     return overlay
 end
 
--- SetJustifyH is ignored until the next SetText. Rows that were filled
--- before the panel chose a side stay on the font's left default, so the
--- short names hug the far edge while the rest sit against the tooltip.
+-- Pin the name to the edge that touches the tooltip. On the right of the
+-- tooltip the text grows away from it. On the left it is the same edge,
+-- flipped, so the name still ends against the tooltip. Justification alone
+-- leaves a row on the font's left default after the text has been drawn.
 local function AlignRow(row, justify)
     if not row or not justify then return end
-    row.text:SetJustifyH(justify)
+    local text = row.text
+    text:ClearAllPoints()
+    text:SetJustifyH(justify)
+    text:SetJustifyV("MIDDLE")
+    if justify == "RIGHT" then
+        text:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+    else
+        text:SetPoint("LEFT", row, "LEFT", 0, 0)
+    end
     row.justified = justify
     if row.cachedText and row.alignText ~= justify then
-        row.text:SetText(row.cachedText)
+        text:SetText(row.cachedText)
         row.alignText = justify
     end
 end
@@ -774,14 +783,10 @@ local function Row(overlay, index)
     row = CreateFrame("Frame", nil, overlay)
     row:EnableMouse(false)
     row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.text:SetAllPoints()
     if row.text.SetWordWrap then row.text:SetWordWrap(false) end
     row.text:SetShadowColor(0, 0, 0, 1)
     row.text:SetShadowOffset(1, -1)
     row.text:SetJustifyV("MIDDLE")
-    -- A row born after the panel has already picked a side keeps the font's
-    -- left default. On the left of the tooltip that default sticks the name
-    -- to the far edge while the older rows sit against the tooltip.
     if overlay.justified then
         AlignRow(row, overlay.justified)
     end
@@ -835,9 +840,6 @@ local function ApplyPlacement(tooltip, overlay, placeRight)
     end
     local justify = placeRight and "LEFT" or "RIGHT"
     overlay.justified = justify
-    -- Reapply even when the side did not change. Rows added as the tooltip
-    -- grows are created after the side was chosen, still left-aligned, and
-    -- a justify change does not move text that was already set.
     for i = 1, overlay.shownRows or 0 do
         AlignRow(overlay.rows[i], justify)
     end
