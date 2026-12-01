@@ -755,6 +755,19 @@ local function MakeOverlay(tooltip)
     return overlay
 end
 
+-- SetJustifyH is ignored until the next SetText. Rows that were filled
+-- before the panel chose a side stay on the font's left default, so the
+-- short names hug the far edge while the rest sit against the tooltip.
+local function AlignRow(row, justify)
+    if not row or not justify then return end
+    row.text:SetJustifyH(justify)
+    row.justified = justify
+    if row.cachedText and row.alignText ~= justify then
+        row.text:SetText(row.cachedText)
+        row.alignText = justify
+    end
+end
+
 local function Row(overlay, index)
     local row = overlay.rows[index]
     if row then return row end
@@ -770,8 +783,7 @@ local function Row(overlay, index)
     -- left default. On the left of the tooltip that default sticks the name
     -- to the far edge while the older rows sit against the tooltip.
     if overlay.justified then
-        row.text:SetJustifyH(overlay.justified)
-        row.justified = overlay.justified
+        AlignRow(row, overlay.justified)
     end
     overlay.rows[index] = row
     return row
@@ -824,13 +836,10 @@ local function ApplyPlacement(tooltip, overlay, placeRight)
     local justify = placeRight and "LEFT" or "RIGHT"
     overlay.justified = justify
     -- Reapply even when the side did not change. Rows added as the tooltip
-    -- grows are created after the side was chosen, still left-aligned.
+    -- grows are created after the side was chosen, still left-aligned, and
+    -- a justify change does not move text that was already set.
     for i = 1, overlay.shownRows or 0 do
-        local row = overlay.rows[i]
-        if row and row.justified ~= justify then
-            row.text:SetJustifyH(justify)
-            row.justified = justify
-        end
+        AlignRow(overlay.rows[i], justify)
     end
 end
 
@@ -1517,7 +1526,7 @@ end
 -- BigWigs Packager replaces these on a version tag. An unpackaged checkout
 -- still has the @...@ token, which is not a build you can match. The date
 -- baked here is only for that checkout; a packaged zip uses X-Last-Updated.
-local SOURCE_UPDATED = "2026-11-30"
+local SOURCE_UPDATED = "11-30-2026"
 
 local function AddonMeta(field)
     local function read(fn, name)
@@ -1536,7 +1545,9 @@ end
 
 local function UpdatedDate(raw)
     if type(raw) ~= "string" then return nil end
-    return raw:match("^(%d%d%d%d%-%d%d%-%d%d)")
+    local year, month, day = raw:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
+    if not year then return nil end
+    return month .. "-" .. day .. "-" .. year
 end
 
 local function VersionLine()
