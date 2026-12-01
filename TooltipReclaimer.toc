@@ -5,6 +5,9 @@
 ## Notes: Names the addon that added each tooltip line. Configure under Options > AddOns, or /ttr options.
 ## Author: Ty
 ## Version: @project-version@
+## X-Last-Updated: @project-date-iso@
+# Leave both tokens. A version tag replaces them in the packaged zip.
+# Do not commit a hand-written version in their place.
 ## SavedVariables: TooltipReclaimerDB
 
 TooltipReclaimer.lua

@@ -847,22 +847,64 @@ end
 
 local entryBuf = {}
 
+local function AcceptSample(overlay, sig, textChanged, count)
+    local trusted = overlay.seenSig == sig
+    overlay.seenSig = sig
+    if not trusted then
+        overlay.pendingConfirm = nil
+        overlay.recheck = true
+        if textChanged or not overlay:IsShown() or overlay.shownRows ~= count then
+            overlay.appliedSig = nil
+            overlay:Hide()
+        end
+        return false
+    end
+    if overlay.pendingConfirm and not textChanged and overlay:IsShown()
+        and overlay.appliedSig == sig and overlay.shownRows == count then
+        overlay.pendingConfirm = nil
+        return false
+    end
+    return true
+end
+
+local function EntrySig(count)
+    local parts = {}
+    for i = 1, count do
+        local entry = entryBuf[i]
+        parts[i] = tostring(entry.rel) .. "/" .. tostring(entry.height) .. "/" .. (entry.text or "")
+    end
+    return table.concat(parts, "\n")
+end
+
 local function Refresh(tooltip)
     local overlay = overlays[tooltip]
     if not db.enabled or not Flag(tooltip, "IsShown") then
-        if overlay then overlay:Hide() end
+        if overlay then
+            overlay:Hide()
+            overlay.seenSig = nil
+            overlay.appliedSig = nil
+            overlay.pendingConfirm = nil
+        end
         return
     end
     if not OnScreen(tooltip) then
         offscreen[tooltip] = true
-        if overlay then overlay:Hide() end
+        if overlay then
+            overlay:Hide()
+            overlay.seenSig = nil
+            overlay.pendingConfirm = nil
+        end
         return
     end
     offscreen[tooltip] = nil
 
     local tipTop = Metric(tooltip, "GetTop")
     if not tipTop then
-        if overlay then overlay:Hide() end
+        if overlay then
+            overlay:Hide()
+            overlay.seenSig = nil
+            overlay.pendingConfirm = nil
+        end
         return
     end
 
@@ -935,22 +977,20 @@ local function Refresh(tooltip)
 
     if n == 0 then
         overlay.shownRows = 0
+        overlay.appliedSig = nil
+        overlay.seenSig = nil
+        overlay.pendingConfirm = nil
         overlay:Hide()
         return
     end
 
-    local unchanged = not textChanged and overlay:IsShown() and overlay.shownRows == n
-    if unchanged then
-        for i = 1, n do
-            local row = overlay.rows[i]
-            local entry = entryBuf[i]
-            if not row or row.rel ~= entry.rel or row.lastH ~= entry.height then
-                unchanged = false
-                break
-            end
-        end
-    end
-    if unchanged then return end
+    -- Line rects update a frame after the text, and a fast hover reads them
+    -- while the tooltip is still the previous item. Two identical samples
+    -- mean the layout has caught up. Until then keep the last good column,
+    -- or hide it when the labels themselves changed, so a shifted column
+    -- cannot stick for the rest of the hover.
+    local sig = EntrySig(n)
+    if not AcceptSample(overlay, sig, textChanged, n) then return end
 
     local padX, padY = 6, 3
     local width = maxWidth + padX * 2
@@ -993,6 +1033,9 @@ local function Refresh(tooltip)
 
     overlay.relY = overlayTop - tipTop
     overlay.placeWidth = width
+    overlay.appliedSig = sig
+    overlay.pendingConfirm = true
+    overlay.recheck = true
     ApplyPlacement(tooltip, overlay, ShouldPlaceRight(tooltip, width))
     overlay:Show()
 end
@@ -1027,12 +1070,17 @@ local function Reposition(tooltip)
 end
 
 -- The overlay is anchored to the tooltip, so it follows the cursor without
--- being rebuilt. Content is drawn the frame after it changes. Which side it
--- sits on is checked on a short timer, only while a tooltip is on screen.
+-- being rebuilt. GetTop is still the previous tooltip until the next frame,
+-- so a hover that lands in this frame is drawn on the one after. Which side
+-- the column sits on is checked on a short timer, only while a tooltip is
+-- on screen.
 local PLACE_EVERY = 0.1
-local dirtyA, dirtyB = {}, {}
-local dirtyList = dirtyA
-local dirtySet = {}
+local hold, ready = {}, {}
+local wave = {}
+
+local function Pending()
+    return next(hold) ~= nil or next(ready) ~= nil
+end
 
 local function Watch(tooltip, on)
     if on then
@@ -1044,39 +1092,69 @@ local function Watch(tooltip, on)
         visible[tooltip] = nil
         visibleCount = visibleCount - 1
     end
-    if visibleCount > 0 or #dirtyList > 0 then
+    if visibleCount > 0 or Pending() then
         driver:Show()
     end
 end
 
-QueueRefresh = function(tooltip)
-    if refreshing or not db.enabled or not tooltip or dirtySet[tooltip] then return end
+-- hold waits out the rest of this frame. OnUpdate moves it to ready, and the
+-- next OnUpdate draws it. A tooltip that changes again this frame stays in
+-- hold, so the draw uses the layout from after the last change.
+local function Schedule(tooltip)
+    if not db.enabled or not tooltip or hold[tooltip] then return end
     if not tracked[tooltip] then return end
     if not Flag(tooltip, "IsShown") then return end
-    dirtySet[tooltip] = true
-    dirtyList[#dirtyList + 1] = tooltip
+    hold[tooltip] = true
     driver:Show()
+end
+
+QueueRefresh = function(tooltip)
+    if refreshing then return end
+    Schedule(tooltip)
+end
+
+local function FinishRefresh(tooltip)
+    SafeRefresh(tooltip)
+    local overlay = overlays[tooltip]
+    if overlay and overlay.recheck then
+        overlay.recheck = nil
+        Schedule(tooltip)
+    end
+end
+
+local function Take(set)
+    local n = 0
+    for tooltip in pairs(set) do
+        n = n + 1
+        wave[n] = tooltip
+    end
+    for i = 1, n do
+        set[wave[i]] = nil
+    end
+    return n
 end
 
 driver = CreateFrame("Frame")
 driver:Hide()
 driver.placeIn = PLACE_EVERY
 driver:SetScript("OnUpdate", function(self, elapsed)
-    if #dirtyList > 0 then
-        -- Swap first so a refresh that dirties another tooltip cannot walk
-        -- the list it is appending to.
-        local batch = dirtyList
-        dirtyList = (batch == dirtyA) and dirtyB or dirtyA
-        for i = 1, #batch do
-            local tooltip = batch[i]
-            batch[i] = nil
-            dirtySet[tooltip] = nil
-            SafeRefresh(tooltip)
+    local n = Take(ready)
+    for i = 1, n do
+        local tooltip = wave[i]
+        wave[i] = nil
+        if not hold[tooltip] then
+            FinishRefresh(tooltip)
         end
+    end
+    n = Take(hold)
+    for i = 1, n do
+        local tooltip = wave[i]
+        wave[i] = nil
+        ready[tooltip] = true
     end
 
     if visibleCount == 0 then
-        if #dirtyList == 0 then self:Hide() end
+        if not Pending() then self:Hide() end
         return
     end
 
@@ -1084,7 +1162,9 @@ driver:SetScript("OnUpdate", function(self, elapsed)
     if self.placeIn > 0 then return end
     self.placeIn = PLACE_EVERY
     for tooltip in pairs(visible) do
-        Reposition(tooltip)
+        if not hold[tooltip] and not ready[tooltip] then
+            Reposition(tooltip)
+        end
     end
 end)
 
@@ -1092,7 +1172,7 @@ local function RefreshShown()
     for tooltip in pairs(tracked) do
         if db.enabled and Flag(tooltip, "IsShown") then
             Watch(tooltip, true)
-            SafeRefresh(tooltip)
+            FinishRefresh(tooltip)
         else
             Watch(tooltip, false)
             local overlay = overlays[tooltip]
@@ -1114,7 +1194,13 @@ local function Track(tooltip)
         tooltip:HookScript("OnHide", function(self)
             Watch(self, false)
             local overlay = overlays[self]
-            if overlay then overlay:Hide() end
+            if overlay then
+                overlay:Hide()
+                overlay.appliedSig = nil
+                overlay.seenSig = nil
+                overlay.pendingConfirm = nil
+                overlay.recheck = nil
+            end
         end)
         tooltip:HookScript("OnSizeChanged", function(self, width, height)
             if refreshing or not db.enabled then return end
@@ -1428,14 +1514,17 @@ local function NewAddonRow(parent, addon)
     return row
 end
 
--- BigWigs Packager writes the git tag into the TOC. An unpackaged checkout
--- still has the @project-version@ token, which is not a build you can match.
-local function AddonVersion()
+-- BigWigs Packager replaces these on a version tag. An unpackaged checkout
+-- still has the @...@ token, which is not a build you can match. The date
+-- baked here is only for that checkout; a packaged zip uses X-Last-Updated.
+local SOURCE_UPDATED = "2026-11-30"
+
+local function AddonMeta(field)
     local function read(fn, name)
         if type(fn) ~= "function" or type(name) ~= "string" then return end
-        local ok, value = pcall(fn, name, "Version")
+        local ok, value = pcall(fn, name, field)
         if not ok or type(value) ~= "string" then return end
-        if value == "" or value == "@project-version@" then return end
+        if value == "" or value:sub(1, 1) == "@" then return end
         return value
     end
     local fromCatalog = C_AddOns and C_AddOns.GetAddOnMetadata
@@ -1443,7 +1532,17 @@ local function AddonVersion()
         or read(fromCatalog, SELF)
         or read(GetAddOnMetadata, ADDON)
         or read(GetAddOnMetadata, SELF)
-        or "dev"
+end
+
+local function UpdatedDate(raw)
+    if type(raw) ~= "string" then return nil end
+    return raw:match("^(%d%d%d%d%-%d%d%-%d%d)")
+end
+
+local function VersionLine()
+    local version = AddonMeta("Version") or "dev"
+    local updated = UpdatedDate(AddonMeta("X-Last-Updated")) or SOURCE_UPDATED
+    return "Version " .. version .. "  |  " .. updated
 end
 
 local function RegisterOptions()
@@ -1481,7 +1580,7 @@ local function RegisterOptions()
     version:SetJustifyH("RIGHT")
     version:SetWordWrap(false)
     version:SetTextColor(0.62, 0.62, 0.62)
-    version:SetText("Version " .. AddonVersion())
+    version:SetText(VersionLine())
 
     local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 8, -8)
