@@ -766,6 +766,13 @@ local function Row(overlay, index)
     row.text:SetShadowColor(0, 0, 0, 1)
     row.text:SetShadowOffset(1, -1)
     row.text:SetJustifyV("MIDDLE")
+    -- A row born after the panel has already picked a side keeps the font's
+    -- left default. On the left of the tooltip that default sticks the name
+    -- to the far edge while the older rows sit against the tooltip.
+    if overlay.justified then
+        row.text:SetJustifyH(overlay.justified)
+        row.justified = overlay.justified
+    end
     overlay.rows[index] = row
     return row
 end
@@ -815,11 +822,15 @@ local function ApplyPlacement(tooltip, overlay, placeRight)
         end
     end
     local justify = placeRight and "LEFT" or "RIGHT"
-    if overlay.justified == justify then return end
     overlay.justified = justify
+    -- Reapply even when the side did not change. Rows added as the tooltip
+    -- grows are created after the side was chosen, still left-aligned.
     for i = 1, overlay.shownRows or 0 do
         local row = overlay.rows[i]
-        if row then row.text:SetJustifyH(justify) end
+        if row and row.justified ~= justify then
+            row.text:SetJustifyH(justify)
+            row.justified = justify
+        end
     end
 end
 
