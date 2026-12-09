@@ -10,6 +10,30 @@ local ADDON = ...
 local SELF = "TooltipReclaimer"
 local MAX_LINES = 200
 
+-- Hot-path globals as upvalues (Lua 5.1 GETGLOBAL is a hash lookup).
+local _G = _G
+local type = type
+local pairs = pairs
+local ipairs = ipairs
+local next = next
+local select = select
+local pcall = pcall
+local tostring = tostring
+local print = print
+local GetTime = GetTime
+local debugstack = debugstack
+local hooksecurefunc = hooksecurefunc
+local CreateFrame = CreateFrame
+local UIParent = UIParent
+local floor = math.floor
+local max = math.max
+local min = math.min
+local abs = math.abs
+local format = string.format
+local tconcat = table.concat
+local tsort = table.sort
+local secretCheck = issecretvalue
+
 local db = {
     enabled = true,
     showGame = false,
@@ -76,8 +100,8 @@ end
 -- "number", and a comparison raises once this addon has tainted the execution.
 -- debugstack does this when the call stack itself is secret.
 local function IsSecret(value)
-    if type(issecretvalue) ~= "function" then return false end
-    local ok, secret = pcall(issecretvalue, value)
+    if not secretCheck then return false end
+    local ok, secret = pcall(secretCheck, value)
     return ok and secret and true or false
 end
 
@@ -98,6 +122,19 @@ local function Flag(obj, method)
     local ok, value = pcall(obj[method], obj)
     if not ok or IsSecret(value) then return nil end
     return value
+end
+
+-- Hoisted pcall targets so secret-safe compares do not allocate a closure.
+local function IsEmptyString(value)
+    return value == ""
+end
+
+local function SizeEqual(slot, width, height)
+    return slot[1] == width and slot[2] == height
+end
+
+local function SizeWrite(slot, width, height)
+    slot[1], slot[2] = width, height
 end
 
 local onAddonSeen
@@ -122,8 +159,8 @@ local function FileLabel(addon)
             list[#list + 1] = file
         end
     end
-    table.sort(list)
-    return table.concat(list, ",  ")
+    tsort(list)
+    return tconcat(list, ",  ")
 end
 
 local function NoteSeen(addon, detail)
@@ -151,7 +188,7 @@ end
 local function HSV(h, s, v)
     local c = v * s
     local hp = h / 60
-    local x = c * (1 - math.abs(hp % 2 - 1))
+    local x = c * (1 - abs(hp % 2 - 1))
     local m = v - c
     local r, g, b = 0, 0, 0
     if hp < 1 then r, g, b = c, x, 0
@@ -179,10 +216,10 @@ local function Colored(addon)
     local cached = colored[addon]
     if cached then return cached end
     local r, g, b = Color(addon)
-    cached = string.format("|cff%02x%02x%02x%s|r",
-        math.floor(r * 255 + 0.5),
-        math.floor(g * 255 + 0.5),
-        math.floor(b * 255 + 0.5),
+    cached = format("|cff%02x%02x%02x%s|r",
+        floor(r * 255 + 0.5),
+        floor(g * 255 + 0.5),
+        floor(b * 255 + 0.5),
         addon)
     colored[addon] = cached
     return cached
@@ -198,12 +235,13 @@ end
 local STACK_NEAR, STACK_FAR = 12, 24
 
 local function StackSlice(start, count)
+    if type(debugstack) ~= "function" then return nil end
     local ok, stack = pcall(debugstack, start, count, 0)
     -- A secret stack raises on `==` and on every string op. Check first, and
     -- if a compare still raises, treat the stack as unreadable. That was
     -- erroring on every tooltip write once debugstack started returning secrets.
     if not ok or IsSecret(stack) or type(stack) ~= "string" then return nil end
-    local plain, empty = pcall(function() return stack == "" end)
+    local plain, empty = pcall(IsEmptyString, stack)
     if not plain or empty then return nil end
     return stack
 end
@@ -235,7 +273,7 @@ end
 -- nil means the stack could not be read. Callers leave the previous source
 -- alone: a secret stack is not evidence the line came from the client.
 local function Caller()
-    if not db.enabled or type(debugstack) ~= "function" then return "Game" end
+    if not db.enabled then return "Game" end
     local stack = StackSlice(2, STACK_NEAR)
     if not stack then return end
     local name, detail, blizz, blizzDetail, seen = ParseStack(stack)
@@ -254,8 +292,7 @@ local function Caller()
 end
 
 local function Now()
-    if GetTime then return GetTime() end
-    return 0
+    return GetTime and GetTime() or 0
 end
 
 local function FontString(tooltip, side, index)
@@ -282,10 +319,13 @@ local function HasVisibleText(fs)
     if type(fs.GetText) ~= "function" then return true end
     local ok, text = pcall(fs.GetText, fs)
     if not ok or IsSecret(text) or type(text) ~= "string" then return true end
-    text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|C%x%x%x%x%x%x%x%x", "")
-    text = text:gsub("|r", ""):gsub("|R", "")
-    text = text:gsub("|n", ""):gsub("|N", "")
-    text = text:gsub("|T.-|t", ""):gsub("|A.-|a", "")
+    if text == "" then return false end
+    -- Plain lines skip the markup strip (no '|' and no NBSP).
+    if not text:find("|", 1, true) and not text:find("\194\160", 1, true) then
+        return text:find("%S") ~= nil
+    end
+    text = text:gsub("|[cC]%x%x%x%x%x%x%x%x", ""):gsub("|[rR]", "")
+    text = text:gsub("|[nN]", ""):gsub("|T.-|t", ""):gsub("|A.-|a", "")
     text = text:gsub("\194\160", "")
     return text:find("%S") ~= nil
 end
@@ -311,7 +351,7 @@ end
 -- original would see a new wrapper every time and stack another hook per call.
 local function HookMethod(tooltip, method, handler)
     local fn = tooltip[method]
-    if type(fn) ~= "function" or type(hooksecurefunc) ~= "function" then return end
+    if type(fn) ~= "function" or not hooksecurefunc then return end
     local state = hookedMethods[tooltip]
     if not state then
         state = {}
@@ -322,8 +362,20 @@ local function HookMethod(tooltip, method, handler)
     state[method] = tooltip[method]
 end
 
+local function OnFontStringWrite(self, tooltip)
+    if not db.enabled then return end
+    local addon, detail = Caller()
+    -- Leave justWrote unset when the stack is secret so AddLine can
+    -- try again from its own frame. A secret stack is not "Game",
+    -- and rewriting health must not refresh or replace the source.
+    if not addon then return end
+    justWrote[self] = Now()
+    if not AssignSource(self, addon, detail, ReadText(self), false) then return end
+    QueueRefresh(tooltip)
+end
+
 local function HookFontString(fs, tooltip)
-    if not fs or type(hooksecurefunc) ~= "function" then return end
+    if not fs or not hooksecurefunc then return end
     local state = hookedFonts[fs]
     if state and state.SetText == fs.SetText and state.SetFormattedText == fs.SetFormattedText then
         return
@@ -332,27 +384,21 @@ local function HookFontString(fs, tooltip)
         local ok, parent = pcall(fs.GetParent, fs)
         if ok and type(parent) == "table" then tooltip = parent end
     end
+    -- One shared handler per fontstring, closed over tooltip once at install.
+    local function written(self)
+        OnFontStringWrite(self, tooltip)
+    end
     local function hook(method)
         local fn = fs[method]
         if type(fn) ~= "function" then return end
-        local state = hookedFonts[fs]
-        if not state then
-            state = {}
-            hookedFonts[fs] = state
+        local hooked = hookedFonts[fs]
+        if not hooked then
+            hooked = {}
+            hookedFonts[fs] = hooked
         end
-        if state[method] == fn then return end
-        hooksecurefunc(fs, method, function(self)
-            if not db.enabled then return end
-            local addon, detail = Caller()
-            -- Leave justWrote unset when the stack is secret so AddLine can
-            -- try again from its own frame. A secret stack is not "Game",
-            -- and rewriting health must not refresh or replace the source.
-            if not addon then return end
-            justWrote[self] = Now()
-            if not AssignSource(self, addon, detail, ReadText(self), false) then return end
-            QueueRefresh(tooltip)
-        end)
-        state[method] = fs[method]
+        if hooked[method] == fn then return end
+        hooksecurefunc(fs, method, written)
+        hooked[method] = fs[method]
     end
     hook("SetText")
     hook("SetFormattedText")
@@ -410,6 +456,48 @@ local function SameParts(a, b)
     return true
 end
 
+-- Reuse part records across AssignSource rewrites to cut GC on tooltip rebuilds.
+local partPool, partPoolN = {}, 0
+local partsBuf = {}
+
+local function AcquirePart(addon, detail, n)
+    local part
+    if partPoolN > 0 then
+        part = partPool[partPoolN]
+        partPool[partPoolN] = nil
+        partPoolN = partPoolN - 1
+    else
+        part = {}
+    end
+    part.addon = addon
+    part.detail = detail
+    part.n = n
+    return part
+end
+
+local function ReleaseParts(parts)
+    if not parts then return end
+    for i = 1, #parts do
+        local part = parts[i]
+        parts[i] = nil
+        part.addon, part.detail, part.n = nil, nil, nil
+        partPoolN = partPoolN + 1
+        partPool[partPoolN] = part
+    end
+end
+
+local function CopyParts(src)
+    local n = #src
+    for i = 1, n do
+        local part = src[i]
+        partsBuf[i] = AcquirePart(part.addon, part.detail, part.n)
+    end
+    for i = n + 1, #partsBuf do
+        partsBuf[i] = nil
+    end
+    return partsBuf, n
+end
+
 -- True when the label text or which line it sits on changed.
 -- upgradeOnly fills a line AddLine created before its fontstring was hooked.
 -- A later SetText (upgradeOnly false) is the real writer and replaces it.
@@ -437,25 +525,23 @@ AssignSource = function(fs, addon, detail, text, upgradeOnly)
     if prev and usable and type(prev.text) == "string" then
         local rest = Appended(prev.text, usable)
         if rest then
-            parts = {}
             if prev.parts then
-                for i = 1, #prev.parts do
-                    local part = prev.parts[i]
-                    parts[i] = { addon = part.addon, detail = part.detail, n = part.n }
-                end
+                CopyParts(prev.parts)
             else
-                parts[1] = {
-                    addon = prev.addon,
-                    detail = prev.detail,
-                    n = LineCount(prev.text),
-                }
+                partsBuf[1] = AcquirePart(prev.addon, prev.detail, LineCount(prev.text))
+                for i = 2, #partsBuf do partsBuf[i] = nil end
+            end
+            parts = {}
+            for i = 1, #partsBuf do
+                parts[i] = partsBuf[i]
+                partsBuf[i] = nil
             end
             local added = LineCount(rest)
             local last = parts[#parts]
             if last and last.addon == addon and last.detail == detail then
                 last.n = (last.n or 1) + added
             else
-                parts[#parts + 1] = { addon = addon, detail = detail, n = added }
+                parts[#parts + 1] = AcquirePart(addon, detail, added)
             end
         end
     end
@@ -467,7 +553,7 @@ AssignSource = function(fs, addon, detail, text, upgradeOnly)
             if usable then prev.text = usable end
             return false
         end
-        parts = { { addon = addon, detail = detail, n = n } }
+        parts = { AcquirePart(addon, detail, n) }
     end
 
     local multi = #parts > 1 or (parts[1].n or 1) > 1
@@ -476,15 +562,24 @@ AssignSource = function(fs, addon, detail, text, upgradeOnly)
         or (multi and usable and prev.text ~= usable)
     if not changed then
         if usable then prev.text = usable end
+        ReleaseParts(parts)
         return false
     end
     NoteSeen(addon, detail)
-    sourceOf[fs] = {
-        addon = addon,
-        detail = detail,
-        text = usable or (prev and prev.text) or nil,
-        parts = parts,
-    }
+    if prev then
+        ReleaseParts(prev.parts)
+        prev.addon = addon
+        prev.detail = detail
+        prev.text = usable or prev.text or nil
+        prev.parts = parts
+    else
+        sourceOf[fs] = {
+            addon = addon,
+            detail = detail,
+            text = usable,
+            parts = parts,
+        }
+    end
     return true
 end
 
@@ -565,10 +660,14 @@ end
 ClearSources = function(tooltip)
     ForEachLine(tooltip, function(_, left, right)
         if left then
+            local src = sourceOf[left]
+            if src then ReleaseParts(src.parts) end
             sourceOf[left] = nil
             justWrote[left] = nil
         end
         if right then
+            local src = sourceOf[right]
+            if src then ReleaseParts(src.parts) end
             sourceOf[right] = nil
             justWrote[right] = nil
         end
@@ -720,15 +819,25 @@ local function FillPair(a, aDetail, b, bDetail, includeGame)
     return n
 end
 
+local formatNames, formatDetails = {}, {}
+
 local function FormatSources(sources, withFile)
-    local names, details = {}, {}
-    for _, src in ipairs(sources) do
-        names[#names + 1] = Colored(src.addon)
-        if src.detail then details[#details + 1] = src.detail end
+    local names, details = formatNames, formatDetails
+    local nn, nd = 0, 0
+    for i = 1, #sources do
+        local src = sources[i]
+        nn = nn + 1
+        names[nn] = Colored(src.addon)
+        if src.detail then
+            nd = nd + 1
+            details[nd] = src.detail
+        end
     end
-    local text = table.concat(names, "  |cff777777/|r  ")
-    if withFile and #details > 0 then
-        text = text .. "  |cff9a9a9a" .. table.concat(details, " / ") .. "|r"
+    for i = nn + 1, #names do names[i] = nil end
+    for i = nd + 1, #details do details[i] = nil end
+    local text = tconcat(names, "  |cff777777/|r  ")
+    if withFile and nd > 0 then
+        text = text .. "  |cff9a9a9a" .. tconcat(details, " / ") .. "|r"
     end
     return text
 end
@@ -878,13 +987,17 @@ local function AcceptSample(overlay, sig, textChanged, count)
     return true
 end
 
+local sigParts = {}
+
 local function EntrySig(count)
-    local parts = {}
     for i = 1, count do
         local entry = entryBuf[i]
-        parts[i] = tostring(entry.rel) .. "/" .. tostring(entry.height) .. "/" .. (entry.text or "")
+        sigParts[i] = tostring(entry.rel) .. "/" .. tostring(entry.height) .. "/" .. (entry.text or "")
     end
-    return table.concat(parts, "\n")
+    for i = count + 1, #sigParts do
+        sigParts[i] = nil
+    end
+    return tconcat(sigParts, "\n")
 end
 
 local function Refresh(tooltip)
@@ -947,13 +1060,11 @@ local function Refresh(tooltip)
         -- Screen position moves with the cursor. The distance from the
         -- tooltip top does not, so a moving tooltip can keep its anchors.
         entry.mid = mid
-        entry.rel = math.floor((mid - tipTop) * 2 + 0.5) / 2
-        entry.height = math.floor((height or 12) * 2 + 0.5) / 2
+        entry.rel = floor((mid - tipTop) * 2 + 0.5) / 2
+        entry.height = floor((height or 12) * 2 + 0.5) / 2
         entry.text = text
     end
     VisitLines(tooltip, function(_, left, right)
-        HookFontString(left, tooltip)
-        HookFontString(right, tooltip)
         local slots, side = 0, nil
         if Shown(left) then
             slots = LineSlots(left)
@@ -1009,32 +1120,54 @@ local function Refresh(tooltip)
     local topEdge, botEdge
     for i = 1, n do
         local entry = entryBuf[i]
-        local half = math.max(entry.height, 12) / 2
+        local half = max(entry.height, 12) / 2
         local top = entry.mid + half
         local bot = entry.mid - half
-        topEdge = topEdge and math.max(topEdge, top) or top
-        botEdge = botEdge and math.min(botEdge, bot) or bot
+        topEdge = topEdge and max(topEdge, top) or top
+        botEdge = botEdge and min(botEdge, bot) or bot
     end
 
     local level = (Metric(tooltip, "GetFrameLevel") or 0) + 20
     if level > 65535 then level = 65535 end
-    overlay:SetFrameStrata("TOOLTIP")
-    overlay:SetFrameLevel(level)
-    overlay:SetWidth(width)
-    overlay:SetHeight((topEdge - botEdge) + padY * 2)
+    if overlay.cachedStrata ~= "TOOLTIP" then
+        overlay:SetFrameStrata("TOOLTIP")
+        overlay.cachedStrata = "TOOLTIP"
+    end
+    if overlay.cachedLevel ~= level then
+        overlay:SetFrameLevel(level)
+        overlay.cachedLevel = level
+    end
+    if overlay.cachedWidth ~= width then
+        overlay:SetWidth(width)
+        overlay.cachedWidth = width
+    end
+    local boxH = (topEdge - botEdge) + padY * 2
+    if overlay.cachedHeight ~= boxH then
+        overlay:SetHeight(boxH)
+        overlay.cachedHeight = boxH
+    end
 
     local overlayTop = topEdge + padY
     for i = 1, n do
         local entry = entryBuf[i]
         local row = overlay.rows[i]
-        local rowH = math.max(entry.height or 12, 12)
+        local rowH = max(entry.height or 12, 12)
+        local rowTop = entry.mid + rowH / 2
+        local yOff = rowTop - overlayTop
+        local same = row.rel == entry.rel and row.lastH == entry.height
+            and row.lastRowH == rowH and row.lastYOff == yOff
+            and row.lastPadX == padX
         row.rel = entry.rel
         row.lastH = entry.height
-        row:SetHeight(rowH)
-        row:ClearAllPoints()
-        local rowTop = entry.mid + rowH / 2
-        row:SetPoint("TOPLEFT", overlay, "TOPLEFT", padX, rowTop - overlayTop)
-        row:SetPoint("TOPRIGHT", overlay, "TOPRIGHT", -padX, rowTop - overlayTop)
+        row.lastRowH = rowH
+        row.lastYOff = yOff
+        row.lastPadX = padX
+        if not same then
+            row:SetHeight(rowH)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", overlay, "TOPLEFT", padX, yOff)
+            row:SetPoint("TOPRIGHT", overlay, "TOPRIGHT", -padX, yOff)
+        end
         row:Show()
     end
     overlay.shownRows = n
@@ -1216,21 +1349,14 @@ local function Track(tooltip)
         tooltip:HookScript("OnSizeChanged", function(self, width, height)
             if refreshing or not db.enabled then return end
             local slot = sizeOf[self]
-            local same = false
             if slot then
-                local okSame, equal = pcall(function()
-                    return slot[1] == width and slot[2] == height
-                end)
-                same = okSame and equal or false
-            end
-            if same then return end
-            if not slot then
+                local okSame, equal = pcall(SizeEqual, slot, width, height)
+                if okSame and equal then return end
+            else
                 slot = {}
                 sizeOf[self] = slot
             end
-            pcall(function()
-                slot[1], slot[2] = width, height
-            end)
+            pcall(SizeWrite, slot, width, height)
             QueueRefresh(self)
         end)
         if db.enabled and Flag(tooltip, "IsShown") then
@@ -1305,7 +1431,7 @@ local function Dump(tooltip)
 end
 
 local function Status()
-    Say(string.format("%s. Client lines %s. File names %s.",
+    Say(format("%s. Client lines %s. File names %s.",
         db.enabled and "|cff7dffa0on|r" or "|cffff8888off|r",
         db.showGame and "shown" or "hidden",
         db.showFile and "shown" or "hidden"))
@@ -1517,7 +1643,7 @@ local function NewAddonRow(parent, addon)
         self.file:SetPoint("TOPLEFT", self.title, "BOTTOMLEFT", 0, -1)
         self.file:SetPoint("RIGHT", -4, 0)
         local height = Metric(self.file, "GetStringHeight") or 12
-        self:SetHeight(math.max(40, 8 + 16 + height))
+        self:SetHeight(max(40, 8 + 16 + height))
     end
     row:Reflow()
     AttachBlockRowHover(row)
@@ -1677,7 +1803,7 @@ local function RegisterOptions()
                 end
             end
         end
-        table.sort(names, function(a, b)
+        tsort(names, function(a, b)
             local al, bl = a:lower(), b:lower()
             if al == bl then return a < b end
             return al < bl
@@ -1695,10 +1821,10 @@ local function RegisterOptions()
     end
 
     local function Layout()
-        local width = math.max((scroll:GetWidth() or 0) - RIGHT_MARGIN, 1)
+        local width = max((scroll:GetWidth() or 0) - RIGHT_MARGIN, 1)
         panel:SetWidth(width + 8)
-        local inner = math.max(width - PAGE_PAD * 2 - BLOCK_INSET, 1)
-        local blockWidth = math.max(inner - BLOCK_INSET, 1)
+        local inner = max(width - PAGE_PAD * 2 - BLOCK_INSET, 1)
+        local blockWidth = max(inner - BLOCK_INSET, 1)
         block:SetWidth(blockWidth)
         addonBlock:SetWidth(blockWidth)
 
@@ -1728,7 +1854,7 @@ local function RegisterOptions()
             for i, name in ipairs(addonOrder) do
                 local row = addonRows[name]
                 row:Show()
-                row:SetWidth(math.max(addonBlock:GetWidth() - BLOCK_PAD * 2, 1))
+                row:SetWidth(max(addonBlock:GetWidth() - BLOCK_PAD * 2, 1))
                 row:Reflow()
                 row:ClearAllPoints()
                 row:SetPoint("TOPLEFT", addonBlock, "TOPLEFT", BLOCK_PAD, -ay)
@@ -1849,21 +1975,40 @@ SlashCmdList.TOOLTIPRECLAIMER = function(msg)
 end
 
 local catchQueued, pendingTips = false, {}
+local childrenBuf = {}
+
+-- Pack GetChildren() varargs into a reused buffer (no `{...}` table).
+local function PackChildren(...)
+    local count = select("#", ...)
+    for i = 1, count do
+        childrenBuf[i] = select(i, ...)
+    end
+    for i = count + 1, #childrenBuf do
+        childrenBuf[i] = nil
+    end
+    return count
+end
+
+local function ChildrenOf(frame)
+    return PackChildren(frame:GetChildren())
+end
 
 local function CatchNewTooltips()
     catchQueued = false
     local batch = pendingTips
     pendingTips = {}
-    for _, item in ipairs(batch) do
+    for i = 1, #batch do
+        local item = batch[i]
         local name, parent = item[1], item[2]
         if type(name) == "string" and IsGameTooltip(_G[name]) then
             Track(_G[name])
         end
         if type(parent) == "string" then parent = _G[parent] end
         if type(parent) == "table" and parent.GetChildren then
-            local ok, children = pcall(function() return { parent:GetChildren() } end)
-            if ok and type(children) == "table" then
-                for _, child in ipairs(children) do
+            local ok, count = pcall(ChildrenOf, parent)
+            if ok and type(count) == "number" then
+                for c = 1, count do
+                    local child = childrenBuf[c]
                     if IsGameTooltip(child) then Track(child) end
                 end
             end
@@ -1871,7 +2016,7 @@ local function CatchNewTooltips()
     end
 end
 
-if type(hooksecurefunc) == "function" then
+if hooksecurefunc then
     hooksecurefunc("CreateFrame", function(kind, name, parent)
         if kind ~= "GameTooltip" then return end
         pendingTips[#pendingTips + 1] = { name, parent }
