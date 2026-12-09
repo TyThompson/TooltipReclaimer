@@ -25,6 +25,9 @@ local debugstack = debugstack
 local hooksecurefunc = hooksecurefunc
 local CreateFrame = CreateFrame
 local UIParent = UIParent
+local IsShiftKeyDown = IsShiftKeyDown
+local IsControlKeyDown = IsControlKeyDown
+local IsAltKeyDown = IsAltKeyDown
 local floor = math.floor
 local max = math.max
 local min = math.min
@@ -34,10 +37,15 @@ local tconcat = table.concat
 local tsort = table.sort
 local secretCheck = issecretvalue
 
+local MODIFIER_KEYS = { "SHIFT", "CTRL", "ALT" }
+local MODIFIER_LABELS = { SHIFT = "Shift", CTRL = "Ctrl", ALT = "Alt" }
+
 local db = {
     enabled = true,
     showGame = false,
     showFile = true,
+    requireModifier = false,
+    modifierKey = "SHIFT",
     seen = {},
 }
 
@@ -77,6 +85,12 @@ local function LoadDB()
     -- File names start on. This table is account-wide, so turning them off
     -- turns them off for every character.
     if saved.showFile == nil then saved.showFile = true end
+    if saved.requireModifier == nil then saved.requireModifier = false end
+    local key = type(saved.modifierKey) == "string" and saved.modifierKey:upper() or nil
+    if key ~= "SHIFT" and key ~= "CTRL" and key ~= "ALT" then
+        key = "SHIFT"
+    end
+    saved.modifierKey = key
     if type(saved.seen) ~= "table" then saved.seen = {} end
     -- Drop leftover filter data from older versions.
     saved.hidden = nil
@@ -84,6 +98,24 @@ local function LoadDB()
         if type(value) ~= "table" then saved.seen[name] = {} end
     end
     db = saved
+end
+
+-- When requireModifier is off, labels always show. Otherwise the chosen key
+-- must be held (same idea as the client's hold-Shift item compare).
+local function ModifierHeld()
+    if not db.requireModifier then return true end
+    local key = db.modifierKey
+    if key == "CTRL" then
+        return IsControlKeyDown and IsControlKeyDown() and true or false
+    end
+    if key == "ALT" then
+        return IsAltKeyDown and IsAltKeyDown() and true or false
+    end
+    return IsShiftKeyDown and IsShiftKeyDown() and true or false
+end
+
+local function ModifierKeyLabel()
+    return MODIFIER_LABELS[db.modifierKey] or "Shift"
 end
 
 local function IsClient(addon)
@@ -1011,6 +1043,15 @@ local function Refresh(tooltip)
         end
         return
     end
+    if not ModifierHeld() then
+        if overlay then
+            overlay:Hide()
+            overlay.seenSig = nil
+            overlay.appliedSig = nil
+            overlay.pendingConfirm = nil
+        end
+        return
+    end
     if not OnScreen(tooltip) then
         offscreen[tooltip] = true
         if overlay then
@@ -1196,6 +1237,11 @@ end
 
 local function Reposition(tooltip)
     if not db.enabled or not Flag(tooltip, "IsShown") then return end
+    if not ModifierHeld() then
+        local overlay = overlays[tooltip]
+        if overlay and overlay:IsShown() then overlay:Hide() end
+        return
+    end
     local overlay = overlays[tooltip]
     if not OnScreen(tooltip) then
         offscreen[tooltip] = true
@@ -1431,10 +1477,17 @@ local function Dump(tooltip)
 end
 
 local function Status()
-    Say(format("%s. Client lines %s. File names %s.",
+    local modifier
+    if db.requireModifier then
+        modifier = "hold " .. ModifierKeyLabel()
+    else
+        modifier = "always"
+    end
+    Say(format("%s. Client lines %s. File names %s. Labels %s.",
         db.enabled and "|cff7dffa0on|r" or "|cffff8888off|r",
         db.showGame and "shown" or "hidden",
-        db.showFile and "shown" or "hidden"))
+        db.showFile and "shown" or "hidden",
+        modifier))
 end
 
 local function Help()
@@ -1460,6 +1513,8 @@ local InterfaceOptions_AddCategory = InterfaceOptions_AddCategory or function(fr
 end
 
 local optionChecks = {}
+local modifierKeyChecks = {}
+local syncModifierKeyRow
 local optionsCategory, optionsPanel
 
 local function SetOption(key, value)
@@ -1468,6 +1523,23 @@ local function SetOption(key, value)
     if check and check.SetChecked then
         check:SetChecked(db[key])
     end
+    if key == "requireModifier" and syncModifierKeyRow then
+        syncModifierKeyRow()
+    end
+    RefreshShown()
+end
+
+local function SetModifierKey(key)
+    if key ~= "SHIFT" and key ~= "CTRL" and key ~= "ALT" then
+        key = "SHIFT"
+    end
+    db.modifierKey = key
+    for name, check in pairs(modifierKeyChecks) do
+        if check and check.SetChecked then
+            check:SetChecked(name == key)
+        end
+    end
+    if syncModifierKeyRow then syncModifierKeyRow() end
     RefreshShown()
 end
 
@@ -1602,6 +1674,89 @@ local function NewBlockSettingRow(parent, key, label, description)
         if info and info.IsMouseOver and info:IsMouseOver() then return end
         check:Click()
     end)
+
+    return row
+end
+
+local function NewModifierKeyRow(parent)
+    local row = CreateFrame("Frame", nil, parent)
+    row:SetSize(500, 28)
+
+    local title = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    title:SetJustifyH("LEFT")
+    title:SetWordWrap(false)
+    title:SetText("Modifier key")
+    title:SetPoint("LEFT", 4, 0)
+    row.title = title
+
+    local info = CreateInfoButton(row, "Modifier key",
+        "Which key must be held while Hold modifier to show labels is enabled.")
+    row.info = info
+
+    local hoverKids = { info }
+    local labels = {}
+    local CHOICE_SPAN = 72
+    local leftmost
+    for i = #MODIFIER_KEYS, 1, -1 do
+        local key = MODIFIER_KEYS[i]
+        local fromRight = #MODIFIER_KEYS - i
+        local check = CreateFrame("CheckButton",
+            "TooltipReclaimerModifier" .. key .. "CheckButton",
+            row, "InterfaceOptionsCheckButtonTemplate")
+        local templateText = _G[check:GetName() .. "Text"]
+        if templateText then
+            templateText:SetText("")
+            templateText:Hide()
+        end
+        check:SetHitRectInsets(0, 0, 0, 0)
+        check:SetChecked(db.modifierKey == key)
+        check:SetScript("OnClick", function()
+            SetModifierKey(key)
+            PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+        end)
+        modifierKeyChecks[key] = check
+
+        local label = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+        label:SetText(MODIFIER_LABELS[key])
+        label:SetJustifyH("RIGHT")
+        labels[#labels + 1] = label
+
+        check:SetPoint("RIGHT", row, "RIGHT", -2 - fromRight * CHOICE_SPAN, 0)
+        label:SetPoint("RIGHT", check, "LEFT", -2, 0)
+        hoverKids[#hoverKids + 1] = check
+        hoverKids[#hoverKids + 1] = label
+        leftmost = label
+    end
+
+    info:SetPoint("RIGHT", leftmost, "LEFT", -10, 0)
+    title:SetPoint("RIGHT", info, "LEFT", -8, 0)
+
+    AttachBlockRowHover(row, unpack(hoverKids))
+
+    function row:SetEnabledState(on)
+        local alpha = on and 1 or 0.45
+        self.title:SetAlpha(alpha)
+        if on then
+            self.info:Enable()
+        else
+            self.info:Disable()
+        end
+        self.info:SetAlpha(alpha)
+        for _, key in ipairs(MODIFIER_KEYS) do
+            local check = modifierKeyChecks[key]
+            if check then
+                if on then
+                    check:Enable()
+                else
+                    check:Disable()
+                end
+                check:SetAlpha(alpha)
+            end
+        end
+        for i = 1, #labels do
+            labels[i]:SetAlpha(alpha)
+        end
+    end
 
     return row
 end
@@ -1759,6 +1914,7 @@ local function RegisterOptions()
     ApplySectionBlockBackdrop(block)
     block:SetPoint("TOPLEFT", header, "BOTTOMLEFT", BLOCK_INSET, -6)
 
+    local modifierKeyRow = NewModifierKeyRow(block)
     local rows = {
         NewBlockSettingRow(block, "enabled", "Show source labels",
             "Name the addon that added each tooltip line. Labels sit beside the tooltip."),
@@ -1766,7 +1922,22 @@ local function RegisterOptions()
             "Also label lines drawn by the game client (shown as Game / Blizzard)."),
         NewBlockSettingRow(block, "showFile", "Show file names",
             "Append the Lua/XML file and line that wrote each labeled source."),
+        NewBlockSettingRow(block, "requireModifier", "Hold modifier to show labels",
+            "Only show source labels while the chosen modifier key is held."),
+        modifierKeyRow,
     }
+
+    syncModifierKeyRow = function()
+        for name, check in pairs(modifierKeyChecks) do
+            if check and check.SetChecked then
+                check:SetChecked(name == db.modifierKey)
+            end
+        end
+        if modifierKeyRow and modifierKeyRow.SetEnabledState then
+            modifierKeyRow:SetEnabledState(db.requireModifier and true or false)
+        end
+    end
+    syncModifierKeyRow()
 
     local SECTION_GAP = 18
     local addonRows, addonOrder = {}, {}
@@ -1877,6 +2048,7 @@ local function RegisterOptions()
         for key, check in pairs(optionChecks) do
             check:SetChecked(db[key] and true or false)
         end
+        if syncModifierKeyRow then syncModifierKeyRow() end
     end
 
     onAddonSeen = function()
@@ -2030,10 +2202,35 @@ if hooksecurefunc then
     end)
 end
 
+local function RefreshVisibleLabels()
+    if not db.enabled or visibleCount == 0 then return end
+    if not ModifierHeld() then
+        for tooltip in pairs(visible) do
+            local overlay = overlays[tooltip]
+            if overlay then
+                overlay:Hide()
+                overlay.seenSig = nil
+                overlay.appliedSig = nil
+                overlay.pendingConfirm = nil
+            end
+        end
+        return
+    end
+    for tooltip in pairs(visible) do
+        QueueRefresh(tooltip)
+    end
+end
+
 local events = CreateFrame("Frame")
 events:RegisterEvent("ADDON_LOADED")
 events:RegisterEvent("PLAYER_LOGIN")
+events:RegisterEvent("MODIFIER_STATE_CHANGED")
 events:SetScript("OnEvent", function(_, event, name)
+    if event == "MODIFIER_STATE_CHANGED" then
+        if not db.requireModifier or not db.enabled then return end
+        RefreshVisibleLabels()
+        return
+    end
     if event == "ADDON_LOADED" then
         if name ~= ADDON then return end
         LoadDB()

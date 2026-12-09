@@ -13,6 +13,7 @@ Under **Esc > Options > AddOns > Tooltip Reclaimer**:
 - Show source labels
 - Show client lines
 - Show file names
+- Hold modifier to show labels (optional Shift, Ctrl, or Alt)
 - Detected addon hooks: each addon that has written a tooltip line, with the source file
 
 ## Commands
