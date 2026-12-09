@@ -37,15 +37,22 @@ local tconcat = table.concat
 local tsort = table.sort
 local secretCheck = issecretvalue
 
-local MODIFIER_KEYS = { "SHIFT", "CTRL", "ALT" }
-local MODIFIER_LABELS = { SHIFT = "Shift", CTRL = "Ctrl", ALT = "Alt" }
+-- One account-wide choice. NONE shows labels all the time.
+local MODIFIER_CHOICES = { "NONE", "SHIFT", "CTRL", "ALT" }
+local MODIFIER_LABELS = { NONE = "None", SHIFT = "Shift", CTRL = "Ctrl", ALT = "Alt" }
+
+local function CanonicalModifier(value)
+    if type(value) ~= "string" then return nil end
+    value = value:upper()
+    if value == "CONTROL" then value = "CTRL" end
+    if MODIFIER_LABELS[value] then return value end
+end
 
 local db = {
     enabled = true,
     showGame = false,
     showFile = true,
-    requireModifier = false,
-    modifierKey = "SHIFT",
+    labelModifier = "NONE",
     seen = {},
 }
 
@@ -85,12 +92,23 @@ local function LoadDB()
     -- File names start on. This table is account-wide, so turning them off
     -- turns them off for every character.
     if saved.showFile == nil then saved.showFile = true end
-    if saved.requireModifier == nil then saved.requireModifier = false end
-    local key = type(saved.modifierKey) == "string" and saved.modifierKey:upper() or nil
-    if key ~= "SHIFT" and key ~= "CTRL" and key ~= "ALT" then
-        key = "SHIFT"
+    -- labelModifier lives in this account-wide table (SavedVariables, not
+    -- per character). Older builds stored a checkbox (requireModifier) plus
+    -- modifierKey. The key applied only while that checkbox was on, so an
+    -- off checkbox becomes None. An active Shift, Ctrl, or Alt is kept.
+    -- This addon never wrote a per-character saved table.
+    local chosen = CanonicalModifier(saved.labelModifier)
+    if not chosen then
+        if saved.requireModifier then
+            chosen = CanonicalModifier(saved.modifierKey)
+            if not chosen or chosen == "NONE" then chosen = "SHIFT" end
+        else
+            chosen = "NONE"
+        end
     end
-    saved.modifierKey = key
+    saved.labelModifier = chosen
+    saved.requireModifier = nil
+    saved.modifierKey = nil
     if type(saved.seen) ~= "table" then saved.seen = {} end
     -- Drop leftover filter data from older versions.
     saved.hidden = nil
@@ -100,22 +118,24 @@ local function LoadDB()
     db = saved
 end
 
--- When requireModifier is off, labels always show. Otherwise the chosen key
--- must be held (same idea as the client's hold-Shift item compare).
+-- NONE shows labels all the time. Otherwise that key must be held (same
+-- idea as the client's hold-Shift item compare).
 local function ModifierHeld()
-    if not db.requireModifier then return true end
-    local key = db.modifierKey
+    local key = db.labelModifier
     if key == "CTRL" then
         return IsControlKeyDown and IsControlKeyDown() and true or false
     end
     if key == "ALT" then
         return IsAltKeyDown and IsAltKeyDown() and true or false
     end
-    return IsShiftKeyDown and IsShiftKeyDown() and true or false
+    if key == "SHIFT" then
+        return IsShiftKeyDown and IsShiftKeyDown() and true or false
+    end
+    return true
 end
 
 local function ModifierKeyLabel()
-    return MODIFIER_LABELS[db.modifierKey] or "Shift"
+    return MODIFIER_LABELS[db.labelModifier] or "None"
 end
 
 local function IsClient(addon)
@@ -1478,7 +1498,8 @@ end
 
 local function Status()
     local modifier
-    if db.requireModifier then
+    local key = db.labelModifier
+    if key == "SHIFT" or key == "CTRL" or key == "ALT" then
         modifier = "hold " .. ModifierKeyLabel()
     else
         modifier = "always"
@@ -1513,9 +1534,20 @@ local InterfaceOptions_AddCategory = InterfaceOptions_AddCategory or function(fr
 end
 
 local optionChecks = {}
-local modifierKeyChecks = {}
-local syncModifierKeyRow
+local modifierRadios = {}
 local optionsCategory, optionsPanel
+
+local function SyncModifierRadios()
+    local key = db.labelModifier
+    if key ~= "SHIFT" and key ~= "CTRL" and key ~= "ALT" then
+        key = "NONE"
+    end
+    for name, radio in pairs(modifierRadios) do
+        if radio and radio.SetChecked then
+            radio:SetChecked(name == key)
+        end
+    end
+end
 
 local function SetOption(key, value)
     db[key] = value and true or false
@@ -1523,23 +1555,15 @@ local function SetOption(key, value)
     if check and check.SetChecked then
         check:SetChecked(db[key])
     end
-    if key == "requireModifier" and syncModifierKeyRow then
-        syncModifierKeyRow()
-    end
     RefreshShown()
 end
 
-local function SetModifierKey(key)
+local function SetLabelModifier(key)
     if key ~= "SHIFT" and key ~= "CTRL" and key ~= "ALT" then
-        key = "SHIFT"
+        key = "NONE"
     end
-    db.modifierKey = key
-    for name, check in pairs(modifierKeyChecks) do
-        if check and check.SetChecked then
-            check:SetChecked(name == key)
-        end
-    end
-    if syncModifierKeyRow then syncModifierKeyRow() end
+    db.labelModifier = key
+    SyncModifierRadios()
     RefreshShown()
 end
 
@@ -1678,53 +1702,59 @@ local function NewBlockSettingRow(parent, key, label, description)
     return row
 end
 
-local function NewModifierKeyRow(parent)
+local function NewLabelModifierRow(parent)
     local row = CreateFrame("Frame", nil, parent)
     row:SetSize(500, 28)
 
     local title = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
     title:SetJustifyH("LEFT")
     title:SetWordWrap(false)
-    title:SetText("Modifier key")
+    title:SetText("Hold modifier to show labels")
     title:SetPoint("LEFT", 4, 0)
-    row.title = title
 
-    local info = CreateInfoButton(row, "Modifier key",
-        "Which key must be held while Hold modifier to show labels is enabled.")
-    row.info = info
+    local info = CreateInfoButton(row, "Hold modifier to show labels",
+        "Show source labels only while this key is held. None shows them all the time.")
 
     local hoverKids = { info }
-    local labels = {}
-    local CHOICE_SPAN = 72
+    -- Right edge to right edge. Wide enough for the label plus a 16px radio
+    -- without crowding the question on a normal options page.
+    local CHOICE_SPAN = 64
     local leftmost
-    for i = #MODIFIER_KEYS, 1, -1 do
-        local key = MODIFIER_KEYS[i]
-        local fromRight = #MODIFIER_KEYS - i
-        local check = CreateFrame("CheckButton",
-            "TooltipReclaimerModifier" .. key .. "CheckButton",
-            row, "InterfaceOptionsCheckButtonTemplate")
-        local templateText = _G[check:GetName() .. "Text"]
+    local count = #MODIFIER_CHOICES
+    for i = count, 1, -1 do
+        local key = MODIFIER_CHOICES[i]
+        local fromRight = count - i
+        local radio = CreateFrame("CheckButton",
+            "TooltipReclaimerLabelModifier" .. key,
+            row, "UIRadioButtonTemplate")
+        local templateText = _G[radio:GetName() .. "Text"] or radio.Text
         if templateText then
             templateText:SetText("")
             templateText:Hide()
         end
-        check:SetHitRectInsets(0, 0, 0, 0)
-        check:SetChecked(db.modifierKey == key)
-        check:SetScript("OnClick", function()
-            SetModifierKey(key)
+        radio:SetChecked(db.labelModifier == key)
+        radio:SetScript("OnClick", function(self)
+            -- Clicking the selected radio unchecks it. One option stays on.
+            if self.GetChecked and not self:GetChecked() then
+                self:SetChecked(true)
+            end
+            SetLabelModifier(key)
             PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
         end)
-        modifierKeyChecks[key] = check
+        modifierRadios[key] = radio
 
         local label = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
         label:SetText(MODIFIER_LABELS[key])
         label:SetJustifyH("RIGHT")
-        labels[#labels + 1] = label
 
-        check:SetPoint("RIGHT", row, "RIGHT", -2 - fromRight * CHOICE_SPAN, 0)
-        label:SetPoint("RIGHT", check, "LEFT", -2, 0)
-        hoverKids[#hoverKids + 1] = check
-        hoverKids[#hoverKids + 1] = label
+        radio:SetPoint("RIGHT", row, "RIGHT", -2 - fromRight * CHOICE_SPAN, 0)
+        label:SetPoint("RIGHT", radio, "LEFT", -2, 0)
+        -- Cover the word as well as the circle. Stop short of the info
+        -- button, which sits 10px left of the leftmost label.
+        local labelWidth = label.GetStringWidth and label:GetStringWidth() or 0
+        if not labelWidth or labelWidth < 8 then labelWidth = 36 end
+        radio:SetHitRectInsets(-(labelWidth + 4), 0, -6, -6)
+        hoverKids[#hoverKids + 1] = radio
         leftmost = label
     end
 
@@ -1732,32 +1762,6 @@ local function NewModifierKeyRow(parent)
     title:SetPoint("RIGHT", info, "LEFT", -8, 0)
 
     AttachBlockRowHover(row, unpack(hoverKids))
-
-    function row:SetEnabledState(on)
-        local alpha = on and 1 or 0.45
-        self.title:SetAlpha(alpha)
-        if on then
-            self.info:Enable()
-        else
-            self.info:Disable()
-        end
-        self.info:SetAlpha(alpha)
-        for _, key in ipairs(MODIFIER_KEYS) do
-            local check = modifierKeyChecks[key]
-            if check then
-                if on then
-                    check:Enable()
-                else
-                    check:Disable()
-                end
-                check:SetAlpha(alpha)
-            end
-        end
-        for i = 1, #labels do
-            labels[i]:SetAlpha(alpha)
-        end
-    end
-
     return row
 end
 
@@ -1914,7 +1918,6 @@ local function RegisterOptions()
     ApplySectionBlockBackdrop(block)
     block:SetPoint("TOPLEFT", header, "BOTTOMLEFT", BLOCK_INSET, -6)
 
-    local modifierKeyRow = NewModifierKeyRow(block)
     local rows = {
         NewBlockSettingRow(block, "enabled", "Show source labels",
             "Name the addon that added each tooltip line. Labels sit beside the tooltip."),
@@ -1922,22 +1925,8 @@ local function RegisterOptions()
             "Also label lines drawn by the game client (shown as Game / Blizzard)."),
         NewBlockSettingRow(block, "showFile", "Show file names",
             "Append the Lua/XML file and line that wrote each labeled source."),
-        NewBlockSettingRow(block, "requireModifier", "Hold modifier to show labels",
-            "Only show source labels while the chosen modifier key is held."),
-        modifierKeyRow,
+        NewLabelModifierRow(block),
     }
-
-    syncModifierKeyRow = function()
-        for name, check in pairs(modifierKeyChecks) do
-            if check and check.SetChecked then
-                check:SetChecked(name == db.modifierKey)
-            end
-        end
-        if modifierKeyRow and modifierKeyRow.SetEnabledState then
-            modifierKeyRow:SetEnabledState(db.requireModifier and true or false)
-        end
-    end
-    syncModifierKeyRow()
 
     local SECTION_GAP = 18
     local addonRows, addonOrder = {}, {}
@@ -2048,7 +2037,7 @@ local function RegisterOptions()
         for key, check in pairs(optionChecks) do
             check:SetChecked(db[key] and true or false)
         end
-        if syncModifierKeyRow then syncModifierKeyRow() end
+        SyncModifierRadios()
     end
 
     onAddonSeen = function()
@@ -2227,7 +2216,8 @@ events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("MODIFIER_STATE_CHANGED")
 events:SetScript("OnEvent", function(_, event, name)
     if event == "MODIFIER_STATE_CHANGED" then
-        if not db.requireModifier or not db.enabled then return end
+        local key = db.labelModifier
+        if (key ~= "SHIFT" and key ~= "CTRL" and key ~= "ALT") or not db.enabled then return end
         RefreshVisibleLabels()
         return
     end
